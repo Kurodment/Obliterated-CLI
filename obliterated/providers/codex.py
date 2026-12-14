@@ -16,6 +16,8 @@ class CodexParser:
         self.messages: list[str] = []
         self.errors: list[str] = []
         self.usage: dict = {}
+        self.completed = False  # turn.completed seen
+        self.failed = False     # turn.failed seen ("error" events can be transient retries)
 
     def feed(self, line: str) -> None:
         try:
@@ -40,9 +42,11 @@ class CodexParser:
                 self.stream.tool(f"  ↳ çıkış kodu {item.get('exit_code')}")
             elif itype == "web_search":
                 self.stream.tool("web " + str(item.get("query", ""))[:140])
-        elif kind == "turn.completed" and event.get("usage"):
-            self.usage = event["usage"]
+        elif kind == "turn.completed":
+            self.completed = True
+            self.usage = event.get("usage") or {}
         elif kind in ("error", "turn.failed"):
+            self.failed = self.failed or kind == "turn.failed"
             error = event.get("error")
             self.errors.append(event.get("message") or (error.get("message") if isinstance(error, dict) else str(error)))
 
@@ -76,8 +80,9 @@ class Codex:
         for line in jobs.stream(self.name, self.args(request), prompt, request.cwd, outcome=outcome):
             parser.feed(line)
         text = "\n\n".join(parser.messages).strip()
-        if not text:
-            raise ProviderError((parser.errors[-1] if parser.errors else "") or outcome.get("stderr", "")[-600:]
-                                or "Codex yanıt vermedi.")
+        if parser.failed or outcome.get("code") or not parser.completed or not text:
+            detail = (parser.errors[-1] if parser.errors else "") or outcome.get("stderr", "")[-600:]
+            raise ProviderError("Codex başarısız oldu" + (f": {detail}" if detail else ".")
+                                + (f"\nSon mesaj: {text[-400:]}" if text else ""))
         usage = {"input_tokens": parser.usage.get("input_tokens", 0), "output_tokens": parser.usage.get("output_tokens", 0)}
         return Reply(text, usage)

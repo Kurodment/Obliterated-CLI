@@ -4,6 +4,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import threading
+from collections import deque
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -56,7 +57,7 @@ class Jobs:
                                 env=config.child_env(), creationflags=NO_WINDOW, bufsize=1)
         with self.lock:
             self.running.setdefault(actor, []).append(proc)
-        errors: list[str] = []
+        errors: deque[str] = deque(maxlen=200)  # only the tail is ever used
 
         def drain() -> None:
             for line in proc.stderr:
@@ -88,9 +89,11 @@ class Jobs:
                 if proc in procs:
                     procs.remove(proc)
 
-    def run(self, actor: str, args: list, text: str = "", cwd: Path | None = None) -> subprocess.CompletedProcess:
+    def run(self, actor: str, args: list, text: str = "", cwd: Path | None = None,
+            keep: int = 2000) -> subprocess.CompletedProcess:
+        """Run to completion keeping only the last `keep` stdout lines."""
         outcome: dict = {}
-        lines = list(self.stream(actor, args, text, cwd, outcome=outcome))
+        lines = deque(self.stream(actor, args, text, cwd, outcome=outcome), maxlen=keep)
         return subprocess.CompletedProcess(args, outcome.get("code", 1), "\n".join(lines), outcome.get("stderr", ""))
 
 
@@ -103,10 +106,14 @@ def kill_tree(proc: subprocess.Popen) -> None:
         proc.kill()
 
 
+def git_run(cwd: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", creationflags=NO_WINDOW)
+
+
 def git(cwd: Path, *args: str, check: bool = True, both: bool = False) -> str:
     """Run git. Returns stdout (stdout+stderr when `both`)."""
-    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8",
-                            errors="replace", creationflags=NO_WINDOW)
+    result = git_run(cwd, *args)
     if check and result.returncode:
         raise RuntimeError(f"git {' '.join(args)}: {(result.stderr or result.stdout).strip()}")
     return result.stdout + result.stderr if both else result.stdout

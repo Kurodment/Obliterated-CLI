@@ -9,18 +9,19 @@ import concurrent.futures as futures
 import hashlib
 import json
 import re
+import secrets
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import config
 from .bus import Bus
-from .procs import git
+from .procs import git, git_run
 from .store import Store
 from .team import Team
 
 OTHER = {"Claude": "Codex", "Codex": "Claude"}
-MAX_DIFF = 60000
+MAX_DIFF = 50000
 
 
 def extract_json(text: str) -> dict | None:
@@ -57,6 +58,14 @@ def extract_json(text: str) -> dict | None:
     return None
 
 
+def as_list(value) -> list[str]:
+    if not value:
+        return []
+    if isinstance(value, str):
+        return [part.strip() for part in value.split(",") if part.strip()]
+    return [str(v) for v in value] if isinstance(value, list) else [str(value)]
+
+
 @dataclass
 class Task:
     id: str
@@ -83,13 +92,13 @@ class Plan:
             owner = str(raw.get("owner", "Codex")).strip().title()
             tasks.append(Task(str(raw.get("id") or f"T{number}"), owner if owner in OTHER else "Codex",
                               str(raw.get("title") or raw.get("detail") or "Görev"), str(raw.get("detail") or ""),
-                              [str(f) for f in raw.get("files") or []]))
+                              as_list(raw.get("files"))))
         review = re.compile(r"incele|gözden geçir|review|denetle", re.I)
         building = [t for t in tasks if not (review.search(t.title) and not t.files)]
         tasks = building or tasks  # review happens in its own step; a review "task" would only cost a call
         if not tasks:  # the planner answered in prose: hand the whole plan to Codex as one task
             tasks = [Task("T1", "Codex", fallback_goal[:80], reply.strip()[:6000])]
-        return cls(str(data.get("goal") or fallback_goal), tasks[:6], [str(t) for t in data.get("tests") or []],
+        return cls(str(data.get("goal") or fallback_goal), tasks[:5], [str(t) for t in data.get("tests") or []],
                    str(data.get("notes") or ""))
 
     def summary(self) -> str:
@@ -176,20 +185,39 @@ class Duo:
         git(self.project, "worktree", "add", "-q", "-b", branch, str(path), "HEAD")
         return path, branch, base
 
-    def diff(self, tree: Path) -> str:
+    @staticmethod
+    def snapshot(tree: Path, base: str) -> tuple[str, str]:
+        """Stage everything and return (diff against the run's base, tree hash of that exact state).
+
+        Diffing against `base` (not HEAD) includes commits an agent made itself."""
         git(tree, "add", "-A")
-        return git(tree, "diff", "--cached", "--stat", "--patch", "HEAD")
+        return git(tree, "diff", "--cached", "--stat", "--patch", base), git(tree, "write-tree").strip()
+
+    def save(self, record: dict) -> None:
+        self.store.put("last_duo", json.dumps(record, ensure_ascii=False))
 
     # ------------------------------------------------------------------ flow
     def run(self, task: str, context: str = "") -> DuoResult:
-        jobs = self.team.jobs
-        run_id = "duo-" + time.strftime("%Y%m%d-%H%M%S")
+        run_id = "duo-" + time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(2)
         self.bus.phase("Çalışma kopyası hazırlanıyor")
         tree, branch, base = self.worktree(run_id)
         record = {"run": run_id, "branch": branch, "worktree": str(tree), "base": base, "status": "running", "task": task}
-        self.store.put("last_duo", json.dumps(record, ensure_ascii=False))
+        self.save(record)
         self.post(run_id, "Sistem", "Ekip", "başlangıç", f"Ayrı Git çalışma kopyası: {tree}\nDal: {branch}")
+        try:
+            result = self._run(task, context, record, tree, branch, base)
+        except BaseException as exc:
+            record["status"] = "stopped" if exc.__class__.__name__ == "Stopped" else "failed"
+            record["error"] = str(exc)[:500]
+            self.save(record)
+            self.post(run_id, "Sistem", "Ekip", record["status"],
+                      f"Çalışma yarıda kaldı. Çalışma kopyası incelemen için bırakıldı: {tree}\nDal: {branch}")
+            raise
+        return result
 
+    def _run(self, task: str, context: str, record: dict, tree: Path, branch: str, base: str) -> DuoResult:
+        jobs = self.team.jobs
+        run_id = record["run"]
         # 1. Plan
         self.bus.phase("Claude planlıyor")
         prompt = PLAN_PROMPT.format(task=task, context=("Bağlam:\n" + context + "\n\n") if context else "")
@@ -201,16 +229,18 @@ class Duo:
         reports = self.build(run_id, plan, tree)
         jobs.check()
 
-        # 3. Review / fix loop
+        # 3. Review / fix loop. Approval is bound to the exact tree that was reviewed.
         verdict: dict = {}
+        reviewed = ""
         for round_no in range(1, self.max_rounds + 2):
-            diff = self.diff(tree)
+            diff, reviewed = self.snapshot(tree, base)
             if not diff.strip():
                 self.post(run_id, "Sistem", "Ekip", "sonuç", "Hiç dosya değişmedi.")
                 record["status"] = "empty"
                 break
             verdict = self.review(run_id, plan, reports, diff, tree)
-            if verdict.get("approved"):
+            jobs.check()
+            if verdict["approved"]:
                 record["status"] = "approved"
                 break
             if round_no > self.max_rounds:
@@ -219,23 +249,30 @@ class Duo:
             reports = self.fix(run_id, plan, verdict, tree, round_no)
             jobs.check()
 
-        # 4. Commit on the run branch and save the diff
+        # 4. Commit the reviewed state on the run branch and save the diff
         result = DuoResult(run_id, record["status"], branch, str(tree), summary=verdict.get("summary", ""))
         if record["status"] in ("approved", "needs-attention"):
             git(tree, "add", "-A")
-            git(tree, "-c", "user.name=Obliterated", "-c", "user.email=obliterated@localhost", "commit", "-q",
+            if git(tree, "write-tree").strip() != reviewed:
+                raise RuntimeError("Çalışma kopyası incelemeden sonra değişti; onay geçersiz.")
+            git(tree, "-c", "user.name=Obliterated", "-c", "user.email=obliterated@localhost",
+                "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "--allow-empty",
                 "-m", f"Obliterated DUO: {plan.goal[:60]}", "-m", plan.summary())
+            record["tree"] = reviewed
             patch = git(tree, "diff", f"{base}..HEAD")
             runs = config.DATA / "runs"
             runs.mkdir(parents=True, exist_ok=True)
             path = runs / f"{run_id}.diff"
             path.write_text(patch, encoding="utf-8")
-            result.diff_path = str(path)
-            record["diff"] = str(path)
-        self.store.put("last_duo", json.dumps(record, ensure_ascii=False))
+            result.diff_path = record["diff"] = str(path)
+        self.save(record)
         if record["status"] == "approved" and self.auto_apply:
-            self.bus.say("Sistem", apply_last(self.store, self.project), "Otonom")
-            result.status = "applied"
+            jobs.check()
+            if self.store.get("access") == "oku":
+                self.bus.say("Uyarı", "Salt okunur moda geçildiği için otomatik aktarım yapılmadı.", "Otonom")
+            else:
+                self.bus.say("Sistem", apply_last(self.store, self.project), "Otonom")
+                result.status = "applied"
         return result
 
     def build(self, run_id: str, plan: Plan, tree: Path) -> dict[str, str]:
@@ -277,46 +314,93 @@ class Duo:
     def review(self, run_id: str, plan: Plan, reports: dict[str, str], diff: str, tree: Path) -> dict:
         authors = {t.owner for t in plan.tasks}
         reviewers = [OTHER[a] for a in sorted(authors)]  # each author is reviewed by the other agent
+        chunks = split_diff(diff, MAX_DIFF)  # every hunk is shown to the reviewer; nothing is cut off
         verdicts = []
         for reviewer in reviewers:
-            self.bus.phase(f"{reviewer} inceliyor")
-            prompt = REVIEW_PROMPT.format(goal=plan.goal, plan=plan.summary(), reports="\n\n".join(reports.values()),
-                                          diff=diff[:MAX_DIFF] + ("\n…(kısaltıldı)" if len(diff) > MAX_DIFF else ""))
-            text = self.team.ask(reviewer, prompt, readonly=True, cwd=tree, label="İnceleme").text
-            verdict = extract_json(text) or {"approved": False, "summary": text[:1500],
-                                             "issues": [{"severity": "medium", "detail": text[:1500]}]}
-            issues = verdict.get("issues") or []
-            # a reviewer may approve with low-severity notes; any high/medium issue blocks approval
-            blocking = [i for i in issues if str(i.get("severity", "medium")).lower() in ("high", "medium")]
-            verdict["approved"] = bool(verdict.get("approved")) and not blocking
-            for issue in issues:
-                issue.setdefault("owner", OTHER[reviewer])
-            body = verdict.get("summary", "") + "".join(
-                f"\n• [{i.get('severity', '?')}] {i.get('file', '')} {i.get('detail', '')}" for i in issues)
-            self.post(run_id, reviewer, OTHER[reviewer], "onay" if verdict["approved"] else "düzeltme isteği", body.strip())
-            verdicts.append(verdict)
-        merged = {"approved": all(v["approved"] for v in verdicts),
-                  "summary": " | ".join(v.get("summary", "") for v in verdicts if v.get("summary")),
-                  "issues": [i for v in verdicts for i in v.get("issues") or []]}
-        return merged
+            for number, chunk in enumerate(chunks, 1):
+                self.bus.phase(f"{reviewer} inceliyor" + (f" • parça {number}/{len(chunks)}" if len(chunks) > 1 else ""))
+                part = f"(Diff parça {number}/{len(chunks)}; diğer parçalar ayrıca incelenecek.)\n" if len(chunks) > 1 else ""
+                prompt = REVIEW_PROMPT.format(goal=plan.goal, plan=plan.summary(),
+                                              reports="\n\n".join(reports.values()), diff=part + chunk)
+                text = self.team.ask(reviewer, prompt, readonly=True, cwd=tree, label="İnceleme").text
+                verdict = normalize_verdict(extract_json(text), text, OTHER[reviewer])
+                body = verdict["summary"] + "".join(
+                    f"\n• [{i['severity']}] {i.get('file', '')} {i['detail']}" for i in verdict["issues"])
+                self.post(run_id, reviewer, OTHER[reviewer], "onay" if verdict["approved"] else "düzeltme isteği",
+                          body.strip())
+                verdicts.append(verdict)
+        return {"approved": all(v["approved"] for v in verdicts),
+                "summary": " | ".join(v["summary"] for v in verdicts if v["summary"]),
+                "issues": [i for v in verdicts for i in v["issues"]]}
 
     def fix(self, run_id: str, plan: Plan, verdict: dict, tree: Path, round_no: int) -> dict[str, str]:
         by_owner: dict[str, list[dict]] = {}
         for issue in verdict.get("issues") or []:
-            if str(issue.get("severity", "medium")).lower() == "low":
+            if issue["severity"] in NON_BLOCKING:
                 continue
-            owner = str(issue.get("owner", "Codex")).title()
-            by_owner.setdefault(owner if owner in OTHER else "Codex", []).append(issue)
+            by_owner.setdefault(issue["owner"], []).append(issue)
+        if not by_owner:  # rejected without a concrete blocking issue: send the summary to the main implementer
+            owner = max(OTHER, key=lambda o: sum(t.owner == o for t in plan.tasks))
+            by_owner[owner] = [{"severity": "medium", "file": "", "detail": verdict.get("summary") or "İnceleme onay vermedi."}]
         reports = {}
         for owner, issues in by_owner.items():
             self.bus.phase(f"{owner} düzeltiyor • tur {round_no}")
-            text = "\n".join(f"- [{i.get('severity', '?')}] {i.get('file', '')}: {i.get('detail', '')}" for i in issues)
+            text = "\n".join(f"- [{i['severity']}] {i.get('file', '')}: {i['detail']}" for i in issues)
             prompt = FIX_PROMPT.format(goal=plan.goal, reviewer=OTHER[owner], issues=text,
                                        tests=", ".join(plan.tests) or "uygun testler")
             report = self.team.ask(owner, prompt, cwd=tree, label=f"Düzeltme • tur {round_no}").text
             self.post(run_id, owner, OTHER[owner], f"düzeltme raporu {round_no}", report[:4000])
             reports[owner] = f"{owner} düzeltme: {report[:3000]}"
         return reports
+
+
+NON_BLOCKING = ("low", "info")
+
+
+def normalize_verdict(data, text: str, default_owner: str) -> dict:
+    """Validate a reviewer verdict. Fails closed: only a JSON boolean `true` with no blocking issue approves.
+
+    Unknown severities (e.g. "critical") block; issues given as strings become medium issues."""
+    if not isinstance(data, dict):
+        return {"approved": False, "summary": text[:1500].strip() or "İnceleme yanıtı okunamadı.",
+                "issues": [{"severity": "medium", "file": "", "detail": "Geçerli JSON karar yok: " + text[:1200],
+                            "owner": default_owner}]}
+    raw = data.get("issues")
+    raw = raw if isinstance(raw, list) else ([raw] if raw else [])
+    issues = []
+    for item in raw:
+        if not isinstance(item, dict):
+            item = {"detail": str(item)}
+        owner = str(item.get("owner") or default_owner).strip().title()
+        issues.append({"severity": str(item.get("severity") or "medium").strip().lower(),
+                       "file": str(item.get("file") or ""), "detail": str(item.get("detail") or item.get("message") or ""),
+                       "owner": owner if owner in OTHER else default_owner})
+    blocking = [i for i in issues if i["severity"] not in NON_BLOCKING]
+    return {"approved": data.get("approved") is True and not blocking,
+            "summary": str(data.get("summary") or "")[:2000], "issues": issues}
+
+
+def split_diff(diff: str, limit: int) -> list[str]:
+    """Split a diff into chunks below `limit`, on file boundaries when possible; never drops content."""
+    if len(diff) <= limit:
+        return [diff]
+    files = re.split(r"(?m)^(?=diff --git )", diff)
+    chunks: list[str] = []
+    current = ""
+    for part in files:
+        while len(part) > limit:  # a single huge file: hard split
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(part[:limit])
+            part = part[limit:]
+        if len(current) + len(part) > limit and current:
+            chunks.append(current)
+            current = ""
+        current += part
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def last_run(store: Store) -> dict | None:
@@ -328,18 +412,30 @@ def last_run(store: Store) -> dict | None:
 
 
 def apply_last(store: Store, project: Path) -> str:
+    """Squash-merge the reviewed run branch into the user's checkout. Never reports success it did not get."""
     record = last_run(store)
     if not record:
         raise RuntimeError("Uygulanacak DUO çalışması yok.")
     if record.get("status") not in ("approved", "needs-attention"):
         raise RuntimeError(f"Son DUO çalışması uygulanamaz: {record.get('status')}.")
     branch = record["branch"]
-    out = git(project, "merge", "--squash", branch, check=False, both=True)
-    if "CONFLICT" in out or git(project, "diff", "--name-only", "--diff-filter=U").strip():
-        raise RuntimeError("Birleştirmede çakışma var. Çakışan dosyaları düzeltip commit'le.\n" + out[-1500:])
+    if git(project, "status", "--porcelain", "--untracked-files=no").strip():
+        raise RuntimeError("Projede commit'lenmemiş veya hazırlanmış değişiklikler var. Önce commit'le ya da stash'le, "
+                           "sonra /uygula.")
+    head_tree = git(project, "rev-parse", f"{branch}^{{tree}}", check=False).strip()
+    if record.get("tree") and head_tree != record["tree"]:
+        raise RuntimeError(f"{branch} dalı incelenen halinden farklı. Güvenlik için aktarılmadı.")
+    merge = git_run(project, "merge", "--squash", branch)
+    if merge.returncode:
+        conflicted = git(project, "diff", "--name-only", "--diff-filter=U").strip()
+        detail = (merge.stdout + merge.stderr)[-1500:]
+        if conflicted:
+            raise RuntimeError("Birleştirmede çakışma var. Çakışan dosyalar:\n" + conflicted +
+                               "\nDüzeltip commit'le ya da `git reset --merge` ile geri al.\n" + detail)
+        raise RuntimeError("Birleştirme başarısız, projede değişiklik yapılmadı.\n" + detail)
     staged = git(project, "diff", "--cached", "--stat")
     if not staged.strip():
-        raise RuntimeError("Değişiklik aktarılamadı.\n" + out[-1500:])
+        raise RuntimeError("Aktarılacak değişiklik bulunamadı.")
     tree = Path(record["worktree"])
     if tree.exists():
         git(project, "worktree", "remove", "--force", str(tree), check=False)

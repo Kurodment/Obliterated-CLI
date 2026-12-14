@@ -280,12 +280,15 @@ class Controller:
                     raise ValueError("Son Clodex görevi aktarım için onaylı değil.")
                 return self.bus.say("Sistem", clodex_mode.apply(self.project, run["id"]))
             return self.bus.say("Sistem", collab.apply_last(self.store, self.project), "Aktarım")
+        readonly = False
         if mode == "duo" and self.router.enabled:
             self.bus.phase("Yerel model yönlendiriyor")
             route = self.router.classify(line)
             if route and route.target != "duo":
-                self.bus.say("Sistem", f"Yönlendirme • {route.target}  {route.reason}", "Yerel yönlendirici")
+                note = "  (salt okunur: proje dosyaları değişmez)" if route.target in ("claude", "codex") else ""
+                self.bus.say("Sistem", f"Yönlendirme • {route.target}  {route.reason}{note}", "Yerel yönlendirici")
                 mode = route.target
+                readonly = True  # a classifier must never turn a DUO request into direct writes to the checkout
             elif self.router.failed:
                 self.bus.say("Uyarı", "Yerel model yanıt vermedi; yönlendirme atlandı.")
                 self.router.failed = False
@@ -311,6 +314,8 @@ class Controller:
             self.bus.say("Sistem", text + (f"\n{result.summary}" if result.summary else ""), "DUO sonucu")
             self.context.append(f"DUO sonucu: {result.status} {result.summary[:600]}")
         elif mode == "/clodex":
+            if self.store.get("access") == "oku":
+                raise ValueError("Salt okunur modda /clodex çalışmaz. /izin yaz ile aç.")
             status = clodex_mode.run(self.bus, team.jobs, self.project, task)
             self.context.append("Clodex görevi: " + status)
         elif mode == "paralel":
@@ -318,7 +323,7 @@ class Controller:
                 self.context.append(actor + ": " + body[:1800])
         else:
             actor = MODES[mode]
-            reply = team.ask(actor, task)
+            reply = team.ask(actor, task, readonly=readonly)
             self.context.append(actor + ": " + reply.text[:1800])
 
     def pick_local(self, mode: str, line: str) -> None:

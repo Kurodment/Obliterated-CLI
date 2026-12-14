@@ -19,6 +19,7 @@ Claude planlar ve işi böler. Codex uygular. Sonra birbirlerinin kodunu inceler
 
 ## Ucuz çalışma
 
+- **Güvenlik:** Claude Code'un Windows'ta sandbox'ı yok. Bu yüzden Claude yazma modunda dosya düzenleyebilir ama genel komut çalıştıramaz; testleri Codex kendi sandbox'ında çalıştırır. Onay incelenen tam ağaca bağlıdır; `/uygula` kirli bir projeye veya incelemeden sonra değişmiş bir dala aktarım yapmaz.
 - **Tasarruf modu** (varsayılan açık): Claude çağrıları senin MCP sunucularını, genel ayarlarını ve skill'lerini yüklemez. Ölçüm: basit bir çağrı **0,49 $ → 0,03 $**. `/tasarruf kapa` ile tam yapılandırmaya dönersin.
 - Planlayıcı en fazla 5 görev üretir ve uygulamayı mümkün olduğunca Codex'e verir. Ayrı bir "inceleme görevi" oluşturmaz, çünkü inceleme kendi adımında yapılır.
 - **Yerel yönlendirici** (isteğe bağlı, `/yönlendir aç`): Ücretsiz yerel modelin isteği sınıflandırır (duo / claude / codex / yerel) ve uzun bağlamı özetler. Filtresiz yanıt gerektiren işleri yerel modele gönderir; bunu `/yönlendir yerel kapa` ile kapatabilirsin. Yerel model kapalıysa sessizce normal akışa döner.

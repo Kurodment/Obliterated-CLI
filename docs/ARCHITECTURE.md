@@ -44,3 +44,21 @@
 | `manager.get()` `None` döndüğünde çöküyordu | Açık hata mesajı |
 | `--check` Türkçe karakterde çöküyordu (cp1252) | stdout UTF-8 |
 | Hiç test yoktu | Sağlayıcı ayrıştırıcıları, DUO akışı, denetleyici ve arayüz testleri (pytest + Textual pilot) |
+
+## İlk Codex/Clodex incelemesinden sonra (commit bd28222)
+
+Clodex'te 6 bağımsız denetçi (Claude planı, Codex mimari/performans/taşınabilirlik/güvenlik/test boşluğu) commit'i reddetti. Düzeltilenler:
+
+- **Kontrolsüz aktarım:** `/uygula` artık kirli veya hazırlanmış değişiklik içeren bir projeyi reddediyor. `git merge --squash` çıkış kodunu kontrol ediyor. Hata olursa çalışmayı "uygulandı" diye işaretlemiyor ve worktree'yi silmiyor.
+- **İnceleme bütünlüğü:**
+  - Diff, kaydedilen başlangıç commit'ine göre alınıyor. Böylece ajanın kendi commit'leri de incelemeye giriyor.
+  - Onay, incelenen tam ağaç hash'ine bağlı. Dal sonradan değişirse aktarım reddediliyor.
+  - Büyük diff'ler kesilmiyor, parçalar halinde inceleniyor.
+- **Karar doğrulaması:** Yalnızca JSON `true` ve engelleyici olmayan bulgular onay sayılıyor. `"false"` metni, `critical` veya bilinmeyen önem dereceleri onayı engelliyor. Bozuk biçim çalışmayı çökertmiyor.
+- **İzolasyon:** Yönlendiricinin DUO'dan saptırdığı istekler salt okunur çalışıyor. Claude'un yazma modunda genel kod çalıştırma izni yok (Windows'ta sandbox yok). `/clodex` salt okunur modu dinliyor. Otonom aktarım öncesinde durdurma ve izin tekrar kontrol ediliyor.
+- **Hata görünürlüğü:**
+  - Codex'te `turn.failed`, `turn.completed` eksikliği veya sıfırdan farklı çıkış kodu, önceden metin gelmiş olsa bile hata sayılıyor.
+  - Claude'da sıfırdan farklı çıkış kodu hata sayılıyor.
+  - Yarıda kalan DUO çalışması `failed` / `stopped` olarak kaydediliyor; worktree'nin yeri bildiriliyor.
+- **İptal ve bellek:** Yerel model HTTP'si yardımcı thread'de okunuyor; `/durdur` 0,2 saniyede etkili oluyor. Süreç çıktısının bellekte tutulan kısmı sınırlı.
+- **Derleme:** `build.ps1` her adımın çıkış kodunu kontrol ediyor ve eski bir exe'yi test etmiyor.

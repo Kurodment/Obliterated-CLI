@@ -10,9 +10,9 @@ from ..procs import Jobs
 from .base import ProviderError, Reply, Request
 
 READONLY_TOOLS = "Read,Grep,Glob,WebSearch,WebFetch"
-# In -p mode acceptEdits allows file edits only; these let the implementer run tests and inspect git.
-WRITE_EXTRA = ["Bash(python:*)", "Bash(py:*)", "Bash(pytest:*)", "Bash(npm test:*)", "Bash(npm run:*)",
-               "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)"]
+# In -p mode acceptEdits allows file edits only. Claude Code has no sandbox on Windows, so Claude gets no
+# general code execution (python, npm run, ...): only read-only git commands. Tests run in Codex's sandbox.
+WRITE_EXTRA = ["Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)"]
 
 
 def short_tool(name: str, data: dict) -> str:
@@ -88,7 +88,7 @@ class Claude:
             parser.feed(line)
         result = parser.result or {}
         text = (result.get("result") or "").strip()
-        if result.get("is_error") or (outcome.get("code") and not text):
+        if result.get("is_error") or outcome.get("code") or not result:
             raise ProviderError(text or result.get("api_error") or outcome.get("stderr", "")[-600:]
                                 or "Claude yanıt vermedi.")
         if not text:

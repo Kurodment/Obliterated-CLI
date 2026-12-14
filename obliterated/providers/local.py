@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import queue
 import subprocess
+import threading
 import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -106,6 +108,60 @@ def studio_models() -> list[str]:
     return ["LM/" + m["id"] for m in get_json("models", studio=True).get("data", []) if m.get("id")]
 
 
+_END = object()
+
+
+def _lines(url: str, payload: dict, studio: bool, jobs: Jobs, actor: str):
+    """Yield response lines. The blocking HTTP work runs in a helper thread so a stop request
+    takes effect within ~0.2 s even while the model is loading or the stream has stalled."""
+    box: queue.Queue = queue.Queue()
+    holder: dict = {}
+
+    def reader() -> None:
+        try:
+            try:
+                response = _open(url, payload, timeout=600)
+            except (HTTPError, URLError, TimeoutError, ConnectionError) as exc:
+                error = _error(exc, studio)
+                if studio or "think" not in str(error).lower():
+                    raise error from exc
+                payload.pop("think", None)  # models without a thinking switch
+                try:
+                    response = _open(url, payload, timeout=600)
+                except (HTTPError, URLError, TimeoutError, ConnectionError) as again:
+                    raise _error(again, studio) from again
+            holder["response"] = response
+            with response:
+                for raw in response:
+                    box.put(raw.decode("utf-8", "replace").strip())
+            box.put(_END)
+        except BaseException as exc:  # handed to the consumer
+            box.put(exc)
+
+    threading.Thread(target=reader, daemon=True).start()
+    try:
+        while True:
+            jobs.check(actor)
+            try:
+                item = box.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if item is _END:
+                return
+            if isinstance(item, BaseException):
+                if isinstance(item, ProviderError):
+                    raise item
+                raise ProviderError(f"Yerel model akışı kesildi: {item}") from item
+            yield item
+    finally:
+        response = holder.get("response")
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                pass
+
+
 def trim_history(history: list[dict], ctx: int, keep: int = 24) -> list[dict]:
     """Keep the newest messages that fit roughly in half of the context window (~3 chars per token)."""
     budget = ctx * 3 // 2
@@ -144,39 +200,24 @@ class Local:
             payload = {"model": request.model, "messages": messages, "stream": True, "keep_alive": "5m",
                        "think": False, "options": {"num_ctx": self.ctx}}
         usage: dict = {}
-        try:
-            response = _open(url, payload, timeout=300)
-        except (HTTPError, URLError, TimeoutError, ConnectionError) as exc:
-            error = _error(exc, studio)
-            if not studio and "think" in str(error).lower():  # models without a thinking switch
-                payload.pop("think", None)
-                try:
-                    response = _open(url, payload, timeout=300)
-                except (HTTPError, URLError, TimeoutError, ConnectionError) as again:
-                    raise _error(again, studio) from again
-            else:
-                raise error from exc
-        with response:
-            for raw in response:
-                jobs.check(self.name)
-                line = raw.decode("utf-8", "replace").strip()
-                if studio:
-                    if not line.startswith("data:") or line.endswith("[DONE]"):
-                        continue
-                    chunk = json.loads(line[5:])
-                    for choice in chunk.get("choices", []):
-                        stream.delta((choice.get("delta") or {}).get("content") or "")
-                    if chunk.get("usage"):
-                        usage = {"input_tokens": chunk["usage"].get("prompt_tokens", 0),
-                                 "output_tokens": chunk["usage"].get("completion_tokens", 0)}
-                elif line:
-                    chunk = json.loads(line)
-                    if chunk.get("error"):
-                        raise ProviderError(chunk["error"])
-                    stream.delta((chunk.get("message") or {}).get("content") or "")
-                    if chunk.get("done"):
-                        usage = {"input_tokens": chunk.get("prompt_eval_count", 0),
-                                 "output_tokens": chunk.get("eval_count", 0)}
+        for line in _lines(url, payload, studio, jobs, self.name):
+            if studio:
+                if not line.startswith("data:") or line.endswith("[DONE]"):
+                    continue
+                chunk = json.loads(line[5:])
+                for choice in chunk.get("choices", []):
+                    stream.delta((choice.get("delta") or {}).get("content") or "")
+                if chunk.get("usage"):
+                    usage = {"input_tokens": chunk["usage"].get("prompt_tokens", 0),
+                             "output_tokens": chunk["usage"].get("completion_tokens", 0)}
+            elif line:
+                chunk = json.loads(line)
+                if chunk.get("error"):
+                    raise ProviderError(str(chunk["error"]))
+                stream.delta((chunk.get("message") or {}).get("content") or "")
+                if chunk.get("done"):
+                    usage = {"input_tokens": chunk.get("prompt_eval_count", 0),
+                             "output_tokens": chunk.get("eval_count", 0)}
         text = "".join(stream.text).strip()
         if not text:
             raise ProviderError("Yerel model boş yanıt verdi.")

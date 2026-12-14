@@ -53,7 +53,7 @@ def test_settings_commands(bus, events, repo):
     assert "Komut bulunamadı" in messages(events, "Uyarı")[-1].body
 
 
-def test_queue_while_busy_and_stop(bus, events, repo):
+def test_queue_while_busy(bus, events, repo):
     gate = threading.Event()
 
     def slow(request):
