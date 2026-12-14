@@ -1,6 +1,7 @@
 """The team: runs one agent turn with persona, per-agent settings, streaming and metering."""
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 from . import persona
@@ -10,6 +11,8 @@ from .providers import Claude, Codex, Local, Provider, ProviderError, Reply, Req
 from .store import Store
 
 AGENTS = ("Claude", "Codex", "Yerel")
+NOTE_HEADER = ("Notes the user sent while you work (they may be in Turkish; follow them, they override earlier "
+               "instructions where they conflict):")
 
 
 class Team:
@@ -17,6 +20,30 @@ class Team:
         self.bus, self.store, self.project = bus, store, project
         self.jobs = Jobs()
         self.providers: dict[str, Provider] = providers or {"Claude": Claude(), "Codex": Codex(), "Yerel": Local()}
+        self.lock = threading.Lock()
+        self.spent = 0.0  # reported cost (USD) of the current task; only Claude reports one
+        self.inbox: dict[str, list[str]] = {}  # user notes waiting for an agent's next turn
+
+    def reset(self) -> None:
+        """Start of a new task: clear stop flags, the spend counter and undelivered notes."""
+        self.jobs.reset()
+        with self.lock:
+            self.spent = 0.0
+            self.inbox.clear()
+
+    def intervene(self, actor: str, note: str) -> None:
+        with self.lock:
+            self.inbox.setdefault(actor, []).append(note)
+
+    def undelivered(self) -> dict[str, list[str]]:
+        with self.lock:
+            return {actor: list(notes) for actor, notes in self.inbox.items() if notes}
+
+    def budget(self) -> float:
+        try:
+            return max(float(self.store.get("budget") or 0), 0.0)
+        except ValueError:
+            return 0.0
 
     def local_model(self) -> str:
         return self.store.get("local", "")
@@ -26,6 +53,14 @@ class Team:
             audience: str = "user") -> Reply:
         """audience: "team" when the reply goes to another agent (English), "user" when it is for the user (Turkish)."""
         provider = self.providers[actor]
+        limit = self.budget()
+        with self.lock:
+            if limit and self.spent >= limit:
+                raise ProviderError(f"Bütçe doldu: bu görevde ~${self.spent:.2f} harcandı (sınır ${limit:.2f}). "
+                                    "/bütçe ile sınırı değiştir.")
+            notes = self.inbox.pop(actor, [])
+        if notes:
+            prompt = NOTE_HEADER + "\n" + "\n".join("- " + n for n in notes) + "\n\n" + prompt
         if actor == "Yerel":
             model = model or self.local_model()
             provider.ctx = int(self.store.get("local_ctx") or 0)
@@ -50,5 +85,7 @@ class Team:
         stream.end(shown)
         if reply.usage or reply.cost:
             self.store.meter(actor, reply.usage, reply.cost)
+        with self.lock:
+            self.spent += float(reply.cost or 0)
         self.bus.agent(actor, "hazır")
         return reply

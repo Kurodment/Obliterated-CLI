@@ -8,14 +8,16 @@ from __future__ import annotations
 import concurrent.futures as futures
 import hashlib
 import json
+import os
 import re
 import secrets
+import shutil
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import config
+from . import config, tools
 from .bus import Bus
 from .procs import git, git_run
 from .store import Store
@@ -115,7 +117,8 @@ Rules:
 - Cheapest path: few, clear tasks (at most 5). Most implementation goes to Codex.
 - Give Claude only work it clearly does better: architecture, UI text, documentation.
 - List the files each task touches in "files"; never give one file to two owners.
-- Put the test commands to run in "tests".
+- Put the test commands to run in "tests": plain commands such as `python -m pytest -q` or `npm test`,
+  with no pipes, chaining or redirection.
 - Do not add review tasks: review is a separate automatic step.
 - Write goal, titles and details in English.
 Return exactly one JSON block in this shape:
@@ -186,8 +189,7 @@ class Duo:
             self.bus.say("Uyarı", "Projede commit'lenmemiş değişiklikler var. Ekip son commit üzerinden çalışacak; "
                          "bu değişiklikler görünmeyecek.", "DUO")
         base = git(self.project, "rev-parse", "HEAD").strip()
-        key = hashlib.sha1(str(self.project).lower().encode()).hexdigest()[:10]
-        path = config.WORKTREES / key / run_id
+        path = worktree_root(self.project) / run_id
         path.parent.mkdir(parents=True, exist_ok=True)
         branch = f"obliterated/{run_id}"
         git(self.project, "worktree", "add", "-q", "-b", branch, str(path), "HEAD")
@@ -253,11 +255,14 @@ class Duo:
         plan = Plan.parse(self.team.ask("Claude", prompt, readonly=True, cwd=tree, label="Plan", audience="team").text,
                           task)
         self.post(run_id, "Claude", "Codex", "plan", plan.summary())
+        record["goal"] = plan.goal
+        self.save(record)
         jobs.check()
 
         # 2. Build (owners in parallel when their files do not overlap)
         reports = self.build(run_id, plan, tree)
-        needs_verify = any(t.owner == "Claude" for t in plan.tasks)  # Claude has no shell to run tests
+        local_tests = self.store.flag("run_tests")  # Obliterated runs allow-listed tests itself, no model call
+        needs_verify = local_tests or any(t.owner == "Claude" for t in plan.tasks)  # Claude has no shell
         jobs.check()
 
         # 3. Review / fix loop. Approval is bound to the exact tree that was reviewed.
@@ -280,7 +285,7 @@ class Duo:
                 reports = {**reports, "Test": report}
                 record["validation"] = {"state": state, "tree": reviewed}
                 failed = state == "failed"
-                needs_verify = failed  # after a failure the fixed state must be tested again
+                needs_verify = failed or local_tests  # after a failure the fixed state must be tested again
             verdict = self.review(run_id, plan, reports, diff, tree)
             if failed:  # a test that ran and failed blocks; one that could not run only warns (see autoapply)
                 verdict["approved"] = False
@@ -321,6 +326,16 @@ class Duo:
 
     def verify(self, run_id: str, plan: Plan, tree: Path) -> tuple[str, str]:
         """Returns ("passed" | "failed" | "unverified", report)."""
+        if self.store.flag("run_tests"):
+            refused = [c for c in plan.tests if not tools.test_command(c)]
+            if not refused:
+                self.bus.phase("Obliterated testleri çalıştırıyor")
+                state, report = tools.run_tests(self.team.jobs, tree, plan.tests)
+                report = f"Yerel test sonucu ({state}):\n{report}"
+                self.post(run_id, "Sistem", "Ekip", "test sonucu", report[:4000])
+                return state, report[:3000]
+            self.post(run_id, "Sistem", "Codex", "test izni",
+                      "İzin listesinde olmayan test komutu, Codex'e bırakıldı:\n" + "\n".join(refused))
         self.bus.phase("Codex testleri çalıştırıyor")
         self.post(run_id, "Sistem", "Codex", "test isteği", "Tüm düzenlemeler bitti. Son hal üzerinde testleri çalıştır:\n" +
                   "\n".join(plan.tests))
@@ -477,6 +492,65 @@ def split_diff(diff: str, limit: int) -> list[str]:
     return chunks
 
 
+def worktree_root(project: Path) -> Path:
+    return config.WORKTREES / hashlib.sha1(str(project).lower().encode()).hexdigest()[:10]
+
+
+def identity(project: Path) -> list[str]:
+    """A commit needs an identity; many machines have none configured."""
+    if git(project, "config", "user.email", check=False).strip():
+        return []
+    return ["-c", "user.name=Obliterated", "-c", "user.email=obliterated@localhost"]
+
+
+def commit_project(project: Path, message: str) -> str:
+    """Commit what is staged (or, with nothing staged, the tracked changes). Never adds untracked files."""
+    if not git(project, "diff", "--cached", "--name-only").strip():
+        git(project, "add", "-u")
+    staged = git(project, "diff", "--cached", "--stat")
+    if not staged.strip():
+        raise RuntimeError("Commit'lenecek değişiklik yok. (Yeni dosyalar için önce git add.)")
+    result = git_run(project, *identity(project), "commit", "-q", "-m", message)
+    if result.returncode:
+        raise RuntimeError("Commit başarısız:\n" + (result.stdout + result.stderr)[-1500:])
+    return f"Commit'lendi • {git(project, 'rev-parse', '--short', 'HEAD').strip()}  {message}\n{staged}"
+
+
+def default_message(store: Store) -> str:
+    record = last_run(store) or {}
+    goal = record.get("goal") if record.get("status") == "applied" else ""
+    return "Obliterated: " + (goal or "kayıt")[:72]
+
+
+def cleanup(store: Store, project: Path) -> str:
+    """Remove leftover DUO worktrees and branches. Keeps the last run while it can still be applied."""
+    record = last_run(store) or {}
+    pending = record.get("status") in ("approved", "needs-attention")
+    keep_tree = os.path.normcase(str(Path(record["worktree"]).resolve())) if pending and record.get("worktree") else ""
+    keep_branch = record.get("branch", "") if pending else ""
+    root = worktree_root(project).resolve()
+    trees = 0
+    for line in git(project, "worktree", "list", "--porcelain").splitlines():
+        if not line.startswith("worktree "):
+            continue
+        path = Path(line[9:]).resolve()
+        if path.is_relative_to(root) and os.path.normcase(str(path)) != keep_tree:
+            git(project, "worktree", "remove", "--force", str(path), check=False)
+            trees += 1
+    git(project, "worktree", "prune", check=False)
+    if root.exists():  # folders git no longer knows about
+        for folder in root.iterdir():
+            if folder.is_dir() and os.path.normcase(str(folder.resolve())) != keep_tree:
+                shutil.rmtree(folder, ignore_errors=True)
+    current = git(project, "branch", "--show-current", check=False).strip()
+    branches = 0
+    for branch in git(project, "for-each-ref", "--format=%(refname:short)", "refs/heads/obliterated/").split():
+        if branch not in (keep_branch, current) and not git_run(project, "branch", "-D", branch).returncode:
+            branches += 1
+    kept = f"\nUygulanmayı bekleyen son çalışma korundu: {keep_branch}" if keep_branch else ""
+    return f"Temizlendi • {trees} çalışma kopyası, {branches} dal.{kept}"
+
+
 def last_run(store: Store) -> dict | None:
     raw = store.get("last_duo")
     try:
@@ -528,7 +602,13 @@ def apply_last(store: Store, project: Path) -> str:
         git(project, "worktree", "remove", "--force", str(tree), check=False)
     record["status"] = "applied"
     store.put("last_duo", json.dumps(record, ensure_ascii=False))
-    return f"Değişiklikler projeye aktarıldı ve hazırlandı (commit'lenmedi). Dal korunuyor: {branch}\n{staged}"
+    if store.flag("autocommit"):
+        try:
+            return "Değişiklikler projeye aktarıldı.\n" + commit_project(project, default_message(store))
+        except RuntimeError as exc:
+            return f"Değişiklikler aktarıldı ama otomatik commit yapılamadı: {exc}\n/kaydet ile tekrar dene.\n{staged}"
+    return (f"Değişiklikler projeye aktarıldı ve hazırlandı (commit'lenmedi). /kaydet ile commit'le; sonraki DUO "
+            f"son commit'ten başlar.\nDal korunuyor: {branch}\n{staged}")
 
 
 PARALLEL_ROLES = {"Claude": "Review requirements, user experience, architecture and edge cases.",

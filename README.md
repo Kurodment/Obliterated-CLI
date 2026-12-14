@@ -25,6 +25,18 @@ Claude planlar ve işi böler. Codex uygular. Sonra birbirlerinin kodunu inceler
 - Planlayıcı en fazla 5 görev üretir ve uygulamayı mümkün olduğunca Codex'e verir. Ayrı bir "inceleme görevi" oluşturmaz, çünkü inceleme kendi adımında yapılır.
 - **Yerel yönlendirici** (isteğe bağlı, `/yönlendir aç`): Ücretsiz yerel modelin isteği sınıflandırır (duo / claude / codex / yerel) ve uzun bağlamı özetler. Filtresiz yanıt gerektiren işleri yerel modele gönderir; bunu `/yönlendir yerel kapa` ile kapatabilirsin. Yerel model kapalıysa sessizce normal akışa döner.
 - `/panel` oturum ve proje bazında token sayılarını ve Claude maliyetini gösterir.
+- **Yerel testler** (`/testler aç`): DUO planındaki test komutlarını Codex yerine Obliterated çalışma kopyasında kendisi çalıştırır. Model çağrısı yapılmaz. Yalnızca `pytest`, `python -m pytest`, `npm test`, `cargo test`, `go test`, `dotnet test` gibi izinli komutlar çalışır. Boru, zincirleme, yönlendirme ve klasör dışına çıkan yollar reddedilir; her komutun 5 dakika sınırı vardır. Testler gerçekten geçince `/otonom` otomatik aktarım yapabilir.
+- **Bütçe** (`/bütçe 0.50`): Claude'un bildirdiği maliyet bir görevde bu tutara ulaşınca sonraki çağrı yapılmaz. Codex maliyet bildirmediği için bu tutara sayılmaz. `/bütçe kapa` sınırı kaldırır.
+
+## Çalışırken müdahale
+
+DUO veya paralel mod çalışırken `@codex şu dosyaya dokunma`, `@claude testleri de yaz` ya da ikisine birden `@ekip ...` yazabilirsin. Not panoya düşer ve o ajanın bir sonraki adımının başına eklenir. Görev bitene kadar iletilemeyen notlar sana bildirilir. Diğer mesajlar sıraya alınır.
+
+## Kaydetme ve temizlik
+
+- `/uygula` değişiklikleri projeye aktarır ama commit'lemez. Sonraki DUO son commit'ten başladığı için `/kaydet [mesaj]` ile commit'le. `/kaydet` izlenmeyen yeni dosyaları kendiliğinden eklemez; aktarılan dosyalar zaten hazırlanmış olur.
+- `/kaydet otomatik aç`: Her başarılı aktarımdan sonra otomatik commit yapar.
+- `/temizlik`: Eski DUO çalışma kopyalarını ve `obliterated/duo-*` dallarını siler. Henüz aktarılmamış son çalışma korunur.
 
 ## Dil
 
@@ -54,7 +66,7 @@ Tek dosyalık exe: `scripts\build.ps1` (testleri çalıştırır, sonra `dist\Ob
 
 `Tab` mod · `F1` komutlar · `F2` proje · `F3` demo · `F4` panel · `F5` pano aç/kapa · `Ctrl+X` durdur · `↑` geçmiş · `Ctrl+Q` çık
 
-Önemli komutlar: `/fark`, `/uygula`, `/pano`, `/durdur codex`, `/kuyruk`, `/tur 2`, `/rol codex test mühendisi`, `/ayar claude opus`, `/ayar yerel ctx 16384`, `/model`, `/izin oku`, `/not`, `/web`, `/terminal`, `/tasarruf`, `/persona`, `/yönlendir`. Tam liste için `/yardım`.
+Önemli komutlar: `/fark`, `/uygula`, `/kaydet`, `/temizlik`, `/bütçe`, `/testler`, `/pano`, `/durdur codex`, `/kuyruk`, `/tur 2`, `/rol codex test mühendisi`, `/ayar claude opus`, `/ayar yerel ctx 16384`, `/model`, `/izin oku`, `/not`, `/web`, `/terminal`, `/tasarruf`, `/persona`, `/yönlendir`. Tam liste için `/yardım`.
 
 ## Geliştirme
 

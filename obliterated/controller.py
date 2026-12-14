@@ -26,12 +26,16 @@ LOGGED = ("Sen", "Claude", "Codex", "Yerel", "Uyarı")
 COMMANDS = {
     "/duo": "Claude planlar ve böler • Codex uygular • çapraz inceleme ve düzeltme",
     "/paralel": "İki ajan aynı anda inceler, sonra birbirini değerlendirir",
-    "/claude": "Tek ajan: Claude Code  (@claude metin de olur)",
+    "/claude": "Tek ajan: Claude Code  (@claude metin de olur; DUO sürerken @claude/@codex/@ekip not iletir)",
     "/codex": "Tek ajan: Codex  (@codex metin de olur)",
     "/yerel": "Yerel model sohbeti",
     "/otonom": "DUO + 3 düzeltme turu + onaylanınca otomatik aktarım",
     "/fark": "Son DUO çalışmasının farkı",
     "/uygula": "Son DUO dalını projeye aktar",
+    "/kaydet": "Projedeki değişiklikleri commit'le • /kaydet mesaj • /kaydet otomatik aç|kapa",
+    "/temizlik": "Eski DUO çalışma kopyalarını ve dallarını sil",
+    "/bütçe": "Görev başına Claude harcama sınırı • /bütçe 0.50 • /bütçe kapa",
+    "/testler": "DUO testlerini Obliterated kendisi çalıştırsın (izinli komutlar) • /testler aç|kapa",
     "/pano": "Ajanlar arası mesaj panosu",
     "/durdur": "Hepsini durdur • /durdur codex yalnız bir ajanı",
     "/kuyruk": "Sıradaki mesajlar • /kuyruk sil",
@@ -63,7 +67,8 @@ COMMANDS = {
 }
 ALIASES = {"/help": "/yardım", "/?": "/yardım", "/quit": "/çık", "/exit": "/çık", "/ortak": "/duo"}
 INSTANT = {"/kuyruk", "/durdur", "/panel", "/pano", "/yardım", "/sürüm", "/araçlar", "/geçmiş", "/not", "/rol",
-           "/ayar", "/izin", "/persona", "/yönlendir", "/tur", "/oku", "/fark", "/tasarruf"}
+           "/ayar", "/izin", "/persona", "/yönlendir", "/tur", "/oku", "/fark", "/tasarruf", "/bütçe", "/testler"}
+LIVE = {"claude": ("Claude",), "codex": ("Codex",), "ekip": ("Claude", "Codex")}
 
 
 def tools_info() -> str:
@@ -97,7 +102,7 @@ class Controller:
         self.context: list[str] = []
         self.local_history: list[dict] = []
         self.restoring = False
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()  # input from the UI and the queue drain from the worker never interleave
         bus.subscribe(self._record)
         self.set_project(project)
 
@@ -148,10 +153,11 @@ class Controller:
         line = line.strip()
         if not line:
             return
-        try:
-            self.route(line)
-        except Exception as exc:
-            self.bus.say("Uyarı", str(exc) or type(exc).__name__)
+        with self.lock:
+            try:
+                self.route(line)
+            except Exception as exc:
+                self.bus.say("Uyarı", str(exc) or type(exc).__name__)
 
     def route(self, line: str) -> None:
         first, _, rest = line.partition(" ")
@@ -159,6 +165,10 @@ class Controller:
         arg = rest.strip()
         if key.startswith("@"):
             key = "/" + key[1:]
+        if self.busy and first.startswith("@") and key[1:] in LIVE and arg and self.channel in ("duo", "paralel"):
+            return self.intervene(LIVE[key[1:]], arg)
+        if self.busy and key == "/kaydet" and arg.startswith("otomatik"):
+            return self.settings(key, arg)
         if self.busy and key not in INSTANT:
             if key.startswith("/") and key[1:] not in MODES and key not in ("/otonom", "/web", "/terminal"):
                 self.bus.notify("Görev sürüyor. /durdur veya /kuyruk kullan.")
@@ -181,7 +191,8 @@ class Controller:
             handler(arg)
             return
         if key in ("/geçmiş", "/panel", "/pano", "/araçlar", "/not", "/rol", "/ayar", "/izin", "/sürüm",
-                   "/persona", "/yönlendir", "/tur", "/tasarruf"):
+                   "/persona", "/yönlendir", "/tur", "/tasarruf", "/bütçe", "/testler") or (
+                key == "/kaydet" and arg.startswith("otomatik")):
             self.settings(key, arg)
             return
         if key in ("/oku", "/fark"):
@@ -194,13 +205,20 @@ class Controller:
                 self.select_mode(mode)
                 return
             line = arg
-        elif key in ("/otonom", "/web", "/terminal", "/model", "/studio", "/git", "/uygula"):
+        elif key in ("/otonom", "/web", "/terminal", "/model", "/studio", "/git", "/uygula", "/kaydet", "/temizlik"):
             mode, line = key, arg
             if key in ("/otonom", "/web", "/terminal") and not line:
                 raise ValueError(f"{key} komutundan sonra ne yapılacağını yaz.")
         elif key.startswith("/"):
             raise ValueError("Komut bulunamadı. /yardım ile komutları aç.")
         self.start(mode, line)
+
+    def intervene(self, actors: tuple[str, ...], note: str) -> None:
+        """A note for a running DUO/parallel task: delivered at the start of each named agent's next turn."""
+        for actor in actors:
+            self.team.intervene(actor, note)
+            self.bus.board("Sen", actor, "müdahale", note)
+        self.bus.notify(f"Not iletildi • {' ve '.join(actors)} bir sonraki adımında görecek.")
 
     def select_mode(self, mode: str) -> None:
         if self.busy:
@@ -211,7 +229,7 @@ class Controller:
     # ------------------------------------------------------------------ jobs
     def start(self, mode: str, line: str) -> None:
         self.channel = {"/otonom": "duo", "/web": "codex"}.get(mode, mode if mode in MODES else None)
-        self.team.jobs.reset()
+        self.team.reset()
         self.busy = True
         self.started = time.monotonic()
         self.phase = MODES.get(mode, mode.lstrip("/").title())
@@ -221,13 +239,18 @@ class Controller:
         threading.Thread(target=self.execute, args=(mode, line), daemon=True).start()
 
     def finish(self) -> None:
-        self.busy = False
-        self.channel = None
-        self.bus.publish(Event("ui", body="busy", meta={"busy": False}))
-        if self.pending and self.team.jobs.stop.is_set():
-            self.pending.clear()
-        if self.pending:
-            self.submit(self.pending.popleft())
+        with self.lock:  # nothing typed in the UI can start between "idle" and the next queued line
+            left = self.team.undelivered()
+            if left:
+                self.bus.say("Uyarı", "Görev bitti, şu notlar iletilemedi:\n" +
+                             "\n".join(f"{a}: {n}" for a, notes in left.items() for n in notes), "Müdahale")
+            self.busy = False
+            self.channel = None
+            self.bus.publish(Event("ui", body="busy", meta={"busy": False}))
+            if self.pending and self.team.jobs.stop.is_set():
+                self.pending.clear()
+            if self.pending:
+                self.submit(self.pending.popleft())
 
     def task_text(self, line: str) -> str:
         context = self.router.compress(self.context) if self.context else ""
@@ -261,6 +284,13 @@ class Controller:
             team.ask("Codex", "Search the web, summarize briefly and give the source links. Topic: " + line,
                      readonly=True, web=True, label="Web")
             return
+        if mode == "/temizlik":
+            return self.bus.say("Sistem", collab.cleanup(self.store, self.project), "Temizlik")
+        if mode == "/kaydet":
+            if self.store.get("access") == "oku":
+                raise ValueError("Salt okunur modda commit yapılmaz.")
+            return self.bus.say("Sistem", collab.commit_project(self.project, line or collab.default_message(self.store)),
+                                "Kayıt")
         if mode == "/uygula":
             if self.store.get("access") == "oku":
                 raise ValueError("Salt okunur modda değişiklik aktarılamaz.")
@@ -417,6 +447,37 @@ class Controller:
                 raise ValueError(COMMANDS["/yönlendir"])
             text = (f"Yerel yönlendirici • {'açık' if store.flag('router') else 'kapalı'}   "
                     f"filtresiz işleri yerele gönder • {'açık' if store.flag('router_local', True) else 'kapalı'}")
+        elif key == "/kaydet":
+            value = arg.split()[1:]
+            if value:
+                if value not in (["aç"], ["kapa"]):
+                    raise ValueError("/kaydet otomatik aç veya /kaydet otomatik kapa")
+                store.put("autocommit", value[0])
+            text = ("Otomatik commit • " + ("açık: /uygula ve /otonom aktarımdan sonra commit'ler"
+                    if store.flag("autocommit") else "kapalı: aktarımdan sonra /kaydet ile commit'le"))
+        elif key == "/bütçe":
+            if arg:
+                if arg == "kapa":
+                    store.put("budget", "")
+                else:
+                    try:
+                        value = float(arg.replace(",", ".").lstrip("$"))
+                    except ValueError:
+                        value = -1
+                    if not 0 < value <= 100:
+                        raise ValueError("/bütçe 0.50 gibi bir dolar tutarı (0–100) ya da /bütçe kapa")
+                    store.put("budget", f"{value:g}")
+            limit = store.get("budget")
+            text = (f"Bütçe • görev başına ${limit}  (Claude'un bildirdiği maliyet; aşılınca sonraki çağrı yapılmaz. "
+                    "Codex maliyet bildirmez, sayılmaz.)" if limit else "Bütçe • sınırsız")
+        elif key == "/testler":
+            if arg:
+                if arg not in ("aç", "kapa"):
+                    raise ValueError("/testler aç veya /testler kapa")
+                store.put("run_tests", arg)
+            text = ("Yerel testler • " + ("açık: DUO planındaki test komutlarını Obliterated çalışma kopyasında "
+                    "çalıştırır (yalnız pytest, npm test, cargo test gibi izinli komutlar, 5 dk sınır)"
+                    if store.flag("run_tests") else "kapalı: testleri Codex kendi sandbox'ında çalıştırır"))
         elif key == "/tur":
             if arg:
                 if not arg.isdecimal() or not 0 <= int(arg) <= 5:
@@ -465,6 +526,9 @@ class Controller:
                          f"yönlendirici {'açık' if store.flag('router') else 'kapalı'}")
             lines.append(f"Bu oturum • {tokens_in:,} giriş / {tokens_out:,} çıkış token")
             lines.append(store.stats())
+            lines.append(f"Bütçe {('$' + store.get('budget')) if store.get('budget') else 'sınırsız'}   •   "
+                         f"yerel testler {'açık' if store.flag('run_tests') else 'kapalı'}   •   "
+                         f"otomatik commit {'açık' if store.flag('autocommit') else 'kapalı'}")
             lines.append(f"Codex eforu • {store.get('effort_Codex') or 'varsayılan'}   •   Sağlayıcı kotası bilinmiyor.")
             text = "\n".join(lines)
         self.bus.say("Sistem", text, key)
