@@ -28,6 +28,16 @@ Claude planlar ve işi böler. Codex uygular. Sonra birbirlerinin kodunu inceler
 - **Yerel testler** (`/testler aç`): DUO planındaki test komutlarını Codex yerine Obliterated çalışma kopyasında kendisi çalıştırır. Model çağrısı yapılmaz. Yalnızca `pytest`, `python -m pytest`, `npm test`, `cargo test`, `go test`, `dotnet test` gibi izinli komutlar çalışır. Boru, zincirleme, yönlendirme ve klasör dışına çıkan yollar reddedilir; her komutun 5 dakika sınırı vardır. Testler gerçekten geçince `/otonom` otomatik aktarım yapabilir.
 - **Bütçe** (`/bütçe 0.50`): Claude'un bildirdiği maliyet bir görevde bu tutara ulaşınca sonraki çağrı yapılmaz. Codex maliyet bildirmediği için bu tutara sayılmaz. `/bütçe kapa` sınırı kaldırır.
 
+- **Codex tasarruf modu** (`/tasarruf` ile birlikte, varsayılan açık): Codex çağrıları senin `~/.codex/config.toml` dosyandaki eklentileri ve MCP sunucularını yüklemez, uygulama özelliklerini (tarayıcı, bilgisayar kullanımı) kapatır. Modelin, efor ayarın ve sandbox modun korunur. Ölçüm: Codex'in her iç turu ~%20 daha az bağlam taşır.
+- **Sayaç**: `/panel` ve yan panel, girişi "yeni" ve "önbellek" diye ayrı gösterir. Codex bir görevde kendi içinde 5–10 tur atar ve her turda bağlamı yeniden gönderir. Bu tekrarların %90'ı önbellekten gelir ve çok ucuzdur, bu yüzden toplam girişe bakıp korkma.
+
+## MCP sunucuları (ör. Roblox Studio)
+
+Ajanlar varsayılan olarak hiçbir MCP sunucusu yüklemez. `/mcp` Claude ve Codex ayarlarında tanımlı sunucuları listeler. `/mcp Roblox_Studio codex` yalnızca o sunucuyu yalnızca Codex'e açar; `claude` veya `ikisi` de seçilebilir, `kapa` kapatır.
+
+- Araç tanımları her çağrıya eklenir. Roblox Studio Claude'a ~45k, Codex'e ~7k token ekler (Codex'te çoğu önbellekten gelir). En ucuzu Codex'e açmak.
+- MCP araçları çalışma kopyasının dışında çalışır: örneğin Studio'yu doğrudan değiştirir ve `/uygula` beklemez. `/izin oku` iken MCP kapalıdır.
+
 ## Çalışırken müdahale
 
 DUO veya paralel mod çalışırken `@codex şu dosyaya dokunma`, `@claude testleri de yaz` ya da ikisine birden `@ekip ...` yazabilirsin. Not panoya düşer ve o ajanın bir sonraki adımının başına eklenir. Görev bitene kadar iletilemeyen notlar sana bildirilir. Diğer mesajlar sıraya alınır.

@@ -301,8 +301,9 @@ class Obliterated(App):
             text.append(state[:22] + "\n", theme.TEXT if active else (theme.ERROR if state == "hata" else theme.DIM))
         self.query_one("#agents", Static).update(text)
         if hasattr(self, "controller"):
-            tin, tout = self.controller.store.totals()
-            self.query_one("#usage", Static).update(Text(f"Token  {tin:,} ↓  {tout:,} ↑", theme.DIM))
+            fresh, out, cached = self.controller.store.totals()
+            self.query_one("#usage", Static).update(
+                Text(f"Token  {fresh:,} yeni ↓  {out:,} ↑\n       {cached:,} önbellek", theme.DIM))
 
     def tick(self) -> None:
         state = "●  Hazır"

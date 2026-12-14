@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .. import config
+from .. import config, mcp
 from ..bus import Stream
 from ..procs import Jobs
 from .base import ProviderError, Reply, Request
@@ -66,6 +66,19 @@ class Codex:
             args.append("--search")  # top-level flag: enables the native web_search tool
         args += ["exec", "--json", "--skip-git-repo-check", "--sandbox",
                  "read-only" if request.readonly else "workspace-write"]
+        if request.lean:
+            # Skip the user's config.toml (plugins, every MCP server) and the app features; keep the user's
+            # model and sandbox choices. Measured: ~20% less context on every internal Codex turn.
+            args.append("--ignore-user-config")
+            for key, value in mcp.codex_carry().items():
+                if (key == "model" and request.model) or (key == "model_reasoning_effort" and request.effort):
+                    continue
+                args += ["-c", f"{key}={mcp.toml_value(value)}"]
+            for feature in mcp.CODEX_OFF:
+                args += ["--disable", feature]
+            for name, server in request.mcp.items():  # only the servers the user picked with /mcp
+                server = {**server, "default_tools_approval_mode": "approve"}  # headless: nobody can approve
+                args += ["-c", f"mcp_servers.{mcp.toml_key(name)}={mcp.toml_value(server)}"]
         if request.model:
             args += ["-m", request.model]
         if request.effort:
@@ -86,5 +99,6 @@ class Codex:
             detail = (parser.errors[-1] if parser.errors else "") or outcome.get("stderr", "")[-600:]
             raise ProviderError("Codex başarısız oldu" + (f": {detail}" if detail else ".")
                                 + (f"\nSon mesaj: {text[-400:]}" if text else ""))
-        usage = {"input_tokens": parser.usage.get("input_tokens", 0), "output_tokens": parser.usage.get("output_tokens", 0)}
+        usage = {"input_tokens": parser.usage.get("input_tokens", 0), "output_tokens": parser.usage.get("output_tokens", 0),
+                 "cached_tokens": parser.usage.get("cached_input_tokens", 0)}
         return Reply(text, usage)

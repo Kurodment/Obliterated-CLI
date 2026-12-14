@@ -25,6 +25,7 @@ class Request:
     web: bool = False
     effort: str = ""  # reasoning effort override (Codex), e.g. "low" to save quota
     lean: bool = True  # skip the user's MCP servers, global settings and skills (much cheaper)
+    mcp: dict = field(default_factory=dict)  # MCP servers the user picked for this agent: name -> definition
 
 
 @dataclass

@@ -58,3 +58,13 @@ def events(bus):
     seen = []
     bus.subscribe(seen.append)
     return seen
+
+
+@pytest.fixture(autouse=True)
+def no_user_agent_config(monkeypatch, tmp_path_factory):
+    """Tests never read the real ~/.claude.json or ~/.codex/config.toml."""
+    from obliterated import mcp
+    empty = tmp_path_factory.mktemp("agent-config")
+    monkeypatch.setattr(mcp, "CLAUDE_FILE", empty / "claude.json")
+    monkeypatch.setattr(mcp, "CODEX_FILE", empty / "config.toml")
+    return empty

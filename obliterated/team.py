@@ -1,10 +1,11 @@
 """The team: runs one agent turn with persona, per-agent settings, streaming and metering."""
 from __future__ import annotations
 
+import json
 import threading
 from pathlib import Path
 
-from . import persona
+from . import mcp, persona
 from .bus import Bus
 from .procs import Jobs
 from .providers import Claude, Codex, Local, Provider, ProviderError, Reply, Request
@@ -39,6 +40,17 @@ class Team:
         with self.lock:
             return {actor: list(notes) for actor, notes in self.inbox.items() if notes}
 
+    def mcp_for(self, actor: str) -> dict:
+        """The MCP servers the user picked for this agent (/mcp), never in read-only access (/izin oku)."""
+        if actor not in ("Claude", "Codex") or self.store.get("access") == "oku":
+            return {}
+        chosen = selected_mcp(self.store)
+        names = [name for name, actors in chosen.items() if actor in actors]
+        if not names:
+            return {}
+        defined = mcp.claude_servers() if actor == "Claude" else mcp.codex_servers()
+        return {name: defined[name] for name in names if name in defined}
+
     def budget(self) -> float:
         try:
             return max(float(self.store.get("budget") or 0), 0.0)
@@ -70,7 +82,7 @@ class Team:
         # resolve() expands Windows 8.3 short names (KURODM~1); Claude's permission check rejects them
         request = Request(prompt, Path(cwd or self.project).resolve(), readonly or self.store.get("access") == "oku", model or "",
                           system, history or [], web, self.store.get("effort_" + actor),
-                          self.store.flag("tasarruf", True))
+                          self.store.flag("tasarruf", True), self.mcp_for(actor))
         self.bus.agent(actor, label or "çalışıyor")
         stream = self.bus.stream(actor, label)
         try:
@@ -89,3 +101,11 @@ class Team:
             self.spent += float(reply.cost or 0)
         self.bus.agent(actor, "hazır")
         return reply
+
+
+def selected_mcp(store: Store) -> dict[str, list[str]]:
+    try:
+        data = json.loads(store.get("mcp") or "{}")
+    except ValueError:
+        return {}
+    return {str(k): [a for a in v if a in ("Claude", "Codex")] for k, v in data.items() if isinstance(v, list)}

@@ -12,13 +12,13 @@ import time
 from collections import deque
 from pathlib import Path
 
-from . import VERSION, collab, config, tools
+from . import VERSION, collab, config, mcp, tools
 from .bus import Bus, Event
 from .procs import Stopped, git
 from .providers import local
 from .router import Router
 from .store import Store
-from .team import Team
+from .team import Team, selected_mcp
 
 MODES = {"duo": "Duo", "paralel": "Paralel", "claude": "Claude", "codex": "Codex", "yerel": "Yerel"}
 LOGGED = ("Sen", "Claude", "Codex", "Yerel", "Uyarı")
@@ -56,6 +56,7 @@ COMMANDS = {
     "/web": "Codex ile canlı web araması",
     "/panel": "Ayarlar, kuyruk ve token kullanımı",
     "/araçlar": "MCP ve eklenti yapılandırması",
+    "/mcp": "Ajanlara MCP sunucusu aç • /mcp • /mcp Roblox_Studio codex|claude|ikisi • /mcp Roblox_Studio kapa",
     "/geçmiş": "Oturumlar",
     "/devam": "Oturuma dön • /devam 3",
     "/yeni": "Yeni oturum",
@@ -67,7 +68,7 @@ COMMANDS = {
 }
 ALIASES = {"/help": "/yardım", "/?": "/yardım", "/quit": "/çık", "/exit": "/çık", "/ortak": "/duo"}
 INSTANT = {"/kuyruk", "/durdur", "/panel", "/pano", "/yardım", "/sürüm", "/araçlar", "/geçmiş", "/not", "/rol",
-           "/ayar", "/izin", "/persona", "/yönlendir", "/tur", "/oku", "/fark", "/tasarruf", "/bütçe", "/testler"}
+           "/ayar", "/izin", "/persona", "/yönlendir", "/tur", "/oku", "/fark", "/tasarruf", "/bütçe", "/testler", "/mcp"}
 LIVE = {"claude": ("Claude",), "codex": ("Codex",), "ekip": ("Claude", "Codex")}
 
 
@@ -191,7 +192,7 @@ class Controller:
             handler(arg)
             return
         if key in ("/geçmiş", "/panel", "/pano", "/araçlar", "/not", "/rol", "/ayar", "/izin", "/sürüm",
-                   "/persona", "/yönlendir", "/tur", "/tasarruf", "/bütçe", "/testler") or (
+                   "/persona", "/yönlendir", "/tur", "/tasarruf", "/bütçe", "/testler", "/mcp") or (
                 key == "/kaydet" and arg.startswith("otomatik")):
             self.settings(key, arg)
             return
@@ -455,6 +456,32 @@ class Controller:
                 store.put("autocommit", value[0])
             text = ("Otomatik commit • " + ("açık: /uygula ve /otonom aktarımdan sonra commit'ler"
                     if store.flag("autocommit") else "kapalı: aktarımdan sonra /kaydet ile commit'le"))
+        elif key == "/mcp":
+            chosen = selected_mcp(store)
+            parts = arg.split()
+            if parts:
+                name = mcp.find(parts[0])
+                if not name:
+                    raise ValueError(f"{parts[0]} adında bir MCP sunucusu Claude veya Codex ayarlarında yok. /mcp ile listele.")
+                who = parts[1].lower() if len(parts) > 1 else "codex"
+                targets = {"codex": ["Codex"], "claude": ["Claude"], "ikisi": ["Claude", "Codex"], "kapa": []}.get(who)
+                if targets is None:
+                    raise ValueError(COMMANDS["/mcp"])
+                if targets:
+                    chosen[name] = targets
+                else:
+                    chosen.pop(name, None)
+                store.put("mcp", json.dumps(chosen))
+            claude, codex = mcp.claude_servers(), mcp.codex_servers()
+            lines = []
+            for name in sorted({*claude, *codex}, key=str.lower):
+                where = "/".join(a for a, servers in (("Claude", claude), ("Codex", codex)) if name in servers)
+                active = chosen.get(name)
+                lines.append(f"{'●' if active else '○'} {name:18} tanımlı: {where:13} açık: {', '.join(active) if active else '-'}")
+            text = ("\n".join(lines) or "Claude veya Codex ayarlarında MCP sunucusu yok.") + (
+                "\n\nAçık sunucular seçilen ajanın her çağrısına eklenir ve araç tanımları bağlamı büyütür "
+                "(Roblox: Claude'a ~45k, Codex'e ~7k token). Ucuz olanı: /mcp Roblox_Studio codex. "
+                "MCP araçları çalışma kopyasının dışında çalışır (ör. Studio'yu doğrudan değiştirir); /izin oku iken kapalıdır.")
         elif key == "/bütçe":
             if arg:
                 if arg == "kapa":
@@ -514,7 +541,7 @@ class Controller:
             text = "\n".join(f"{stamp[:5]}  {s} → {t}  [{topic}]  {body[:160]}" for s, t, topic, body, stamp, _ in rows)
             text = text or "Pano boş. Ajanlar arası mesajlar DUO ve paralel modda burada görünür."
         else:  # /panel
-            tokens_in, tokens_out = store.totals()
+            fresh, tokens_out, cached = store.totals()
             lines = [f"Proje {self.project}", f"Oturum {store.session}   •   {len(self.pending)} sırada   •   "
                      f"erişim {store.get('access', 'yaz')}   •   düzeltme turu {store.get('rounds', '2')}"]
             for actor in ("Claude", "Codex"):
@@ -524,7 +551,9 @@ class Controller:
             lines.append(f"Tasarruf {'açık' if store.flag('tasarruf', True) else 'kapalı'}   •   "
                          f"Persona {'açık' if store.flag('persona', True) else 'kapalı'}   •   "
                          f"yönlendirici {'açık' if store.flag('router') else 'kapalı'}")
-            lines.append(f"Bu oturum • {tokens_in:,} giriş / {tokens_out:,} çıkış token")
+            lines.append(f"Bu oturum • {fresh:,} yeni giriş (+{cached:,} önbellekten, çok ucuz) / {tokens_out:,} çıkış token")
+            chosen = selected_mcp(store)
+            lines.append("MCP • " + (", ".join(f"{n} ({'/'.join(a)})" for n, a in chosen.items()) or "kapalı"))
             lines.append(store.stats())
             lines.append(f"Bütçe {('$' + store.get('budget')) if store.get('budget') else 'sınırsız'}   •   "
                          f"yerel testler {'açık' if store.flag('run_tests') else 'kapalı'}   •   "

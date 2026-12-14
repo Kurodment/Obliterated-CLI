@@ -54,7 +54,7 @@ def test_codex_effort_override():
 def test_claude_usage_counts_cache():
     usage = claude.normalize_usage({"input_tokens": 2, "cache_creation_input_tokens": 100,
                                     "cache_read_input_tokens": 50, "output_tokens": 7})
-    assert usage == {"input_tokens": 152, "output_tokens": 7}
+    assert usage == {"input_tokens": 152, "output_tokens": 7, "cached_tokens": 50}
 
 
 def test_codex_parser(bus, events):

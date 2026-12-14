@@ -23,6 +23,7 @@ CREATE INDEX IF NOT EXISTS board_by_session ON board(session,id);
 MIGRATIONS = (
     "ALTER TABLE usage ADD COLUMN cost REAL DEFAULT 0",
     "ALTER TABLE usage ADD COLUMN session INTEGER",
+    "ALTER TABLE usage ADD COLUMN cached INTEGER DEFAULT 0",
 )
 
 
@@ -81,24 +82,29 @@ class Store:
         self.session = int(ident)
 
     def meter(self, actor: str, usage: dict, cost: float = 0.0) -> None:
-        self.query("INSERT INTO usage(project,actor,input,output,cost,session) VALUES(?,?,?,?,?,?)", self.key, actor,
-                   int(usage.get("input_tokens", 0) or 0), int(usage.get("output_tokens", 0) or 0),
-                   float(cost or 0), self.session)
+        self.query("INSERT INTO usage(project,actor,input,output,cost,session,cached) VALUES(?,?,?,?,?,?,?)", self.key,
+                   actor, int(usage.get("input_tokens", 0) or 0), int(usage.get("output_tokens", 0) or 0),
+                   float(cost or 0), self.session, int(usage.get("cached_tokens", 0) or 0))
 
     def stats(self) -> str:
-        rows = self.query("SELECT actor,sum(input),sum(output),count(*),sum(cost) FROM usage WHERE project=? GROUP BY actor",
-                          self.key)
+        rows = self.query("SELECT actor,sum(input),sum(output),count(*),sum(cost),sum(cached) FROM usage WHERE project=? "
+                          "GROUP BY actor", self.key)
         lines = []
-        for actor, i, o, n, cost in rows:
-            line = f"{actor:8} {i or 0:>10,} giriş  {o or 0:>9,} çıkış  {n} çağrı"
+        for actor, i, o, n, cost, cached in rows:
+            line = (f"{actor:8} {(i or 0) - (cached or 0):>9,} yeni giriş (+{cached or 0:,} önbellek)  "
+                    f"{o or 0:>8,} çıkış  {n} çağrı")
             if cost:
                 line += f"  ~${cost:.3f}"
             lines.append(line)
         return "\n".join(lines) or "Henüz ölçülen çağrı yok."
 
-    def totals(self) -> tuple[int, int]:
-        rows = self.query("SELECT sum(input),sum(output) FROM usage WHERE project=? AND session=?", self.key, self.session)
-        return (rows[0][0] or 0, rows[0][1] or 0) if rows else (0, 0)
+    def totals(self) -> tuple[int, int, int]:
+        """(new input, output, cached input) tokens of this session. Cached input is re-sent context that the
+        providers bill at a fraction of the price, so it is shown apart instead of inflating the input count."""
+        rows = self.query("SELECT sum(input),sum(output),sum(cached) FROM usage WHERE project=? AND session=?",
+                          self.key, self.session)
+        total, out, cached = (rows[0][0] or 0, rows[0][1] or 0, rows[0][2] or 0) if rows else (0, 0, 0)
+        return total - cached, out, cached
 
     def post(self, run: str, sender: str, recipient: str, topic: str, body: str) -> None:
         self.query("INSERT INTO board(session,run,sender,recipient,topic,body) VALUES(?,?,?,?,?,?)",

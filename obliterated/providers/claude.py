@@ -71,7 +71,12 @@ class Claude:
         args += ["--tools", READONLY_TOOLS if request.readonly else WRITE_TOOLS]
         # Agents run unsandboxed on Windows: never load MCP servers (they may execute commands) and never run
         # hooks from settings files (a cloned repo's .claude/settings.json could start commands).
-        args += ["--strict-mcp-config", "--disallowedTools", "mcp__*", "--settings", NO_HOOKS]
+        args += ["--strict-mcp-config", "--settings", NO_HOOKS]
+        if request.mcp:  # only the servers the user picked with /mcp, pre-approved (nobody can approve headless)
+            args += ["--mcp-config", json.dumps({"mcpServers": request.mcp})]
+            args += ["--allowedTools", ",".join("mcp__" + name for name in request.mcp)]
+        else:
+            args += ["--disallowedTools", "mcp__*"]
         if request.lean:
             # Measured: a trivial call drops from ~60k context tokens ($0.49) to ~8k ($0.03).
             args += ["--setting-sources", "project", "--disable-slash-commands"]
@@ -103,4 +108,5 @@ class Claude:
 def normalize_usage(usage: dict) -> dict:
     """Claude reports cached prompt tokens separately; count them as input so the meter is honest."""
     total = sum(int(usage.get(k) or 0) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
-    return {"input_tokens": total, "output_tokens": int(usage.get("output_tokens") or 0)}
+    return {"input_tokens": total, "output_tokens": int(usage.get("output_tokens") or 0),
+            "cached_tokens": int(usage.get("cache_read_input_tokens") or 0)}
