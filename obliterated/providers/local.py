@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import queue
+import socket
 import subprocess
 import threading
 import time
@@ -111,13 +112,33 @@ def studio_models() -> list[str]:
 _END = object()
 
 
+def _abort(response) -> None:
+    """Cut the connection without taking the buffered reader's lock (close() would wait for a blocked read)."""
+    try:
+        sock = response.fp.raw._sock
+        sock.shutdown(socket.SHUT_RDWR)
+    except Exception:
+        pass
+
+
 def _lines(url: str, payload: dict, studio: bool, jobs: Jobs, actor: str):
-    """Yield response lines. The blocking HTTP work runs in a helper thread so a stop request
-    takes effect within ~0.2 s even while the model is loading or the stream has stalled."""
-    box: queue.Queue = queue.Queue()
+    """Yield response lines. The blocking HTTP work runs in a helper thread so a stop request takes
+    effect within ~0.2 s, before or after the response headers, and the abandoned request is torn down."""
+    box: queue.Queue = queue.Queue(maxsize=512)
+    cancel = threading.Event()
     holder: dict = {}
 
+    def put(item) -> bool:
+        while not cancel.is_set():
+            try:
+                box.put(item, timeout=0.2)
+                return True
+            except queue.Full:
+                continue
+        return False
+
     def reader() -> None:
+        response = None
         try:
             try:
                 response = _open(url, payload, timeout=600)
@@ -131,12 +152,22 @@ def _lines(url: str, payload: dict, studio: bool, jobs: Jobs, actor: str):
                 except (HTTPError, URLError, TimeoutError, ConnectionError) as again:
                     raise _error(again, studio) from again
             holder["response"] = response
-            with response:
-                for raw in response:
-                    box.put(raw.decode("utf-8", "replace").strip())
-            box.put(_END)
+            if cancel.is_set():  # stopped while connecting: drop the request now
+                return
+            for raw in response:
+                if cancel.is_set() or not put(raw.decode("utf-8", "replace").strip()):
+                    return
+            put(_END)
         except BaseException as exc:  # handed to the consumer
-            box.put(exc)
+            if not cancel.is_set():
+                put(exc)
+        finally:
+            if response is not None:
+                _abort(response)
+                try:
+                    response.close()
+                except Exception:
+                    pass
 
     threading.Thread(target=reader, daemon=True).start()
     try:
@@ -154,12 +185,9 @@ def _lines(url: str, payload: dict, studio: bool, jobs: Jobs, actor: str):
                 raise ProviderError(f"Yerel model akışı kesildi: {item}") from item
             yield item
     finally:
-        response = holder.get("response")
-        if response is not None:
-            try:
-                response.close()
-            except Exception:
-                pass
+        cancel.set()
+        if holder.get("response") is not None:
+            _abort(holder["response"])  # wakes a reader blocked in readline(); it closes the response itself
 
 
 def trim_history(history: list[dict], ctx: int, keep: int = 24) -> list[dict]:

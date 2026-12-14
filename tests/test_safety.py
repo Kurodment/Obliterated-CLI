@@ -6,6 +6,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from pathlib import Path
+
 import pytest
 from conftest import FakeProvider, git
 from test_collab import make_team, reply, write
@@ -14,7 +16,7 @@ from test_controller import fake_team_factory, messages, wait_idle
 from obliterated import collab, tools
 from obliterated.controller import Controller
 from obliterated.procs import Jobs, Stopped
-from obliterated.providers import ProviderError, Request, codex, local
+from obliterated.providers import ProviderError, Request, claude, codex, local
 
 APPROVE = reply({"approved": True, "summary": "ok", "issues": []})
 PLAN = reply({"goal": "g", "tasks": [{"id": "T1", "owner": "Codex", "title": "t", "files": ["f.py"]}]})
@@ -42,21 +44,84 @@ def test_apply_reports_conflict_and_does_not_mark_applied(bus, repo):
     (repo / "f.py").write_text("x = 2\n", encoding="utf-8")
     git(repo, "add", "-A")
     git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "user")
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="çakışma") as error:
         collab.apply_last(store, repo)
-    assert collab.last_run(store)["status"] == "approved"
+    assert "f.py" in str(error.value)
+    assert collab.last_run(store)["status"] == "approved" and Path(collab.last_run(store)["worktree"]).exists()
 
 
 def test_apply_refuses_branch_changed_after_review(bus, repo):
     result, store = approved_run(bus, repo)
-    tree = repo.parent / "unused"
-    worktree = collab.last_run(store)["worktree"]
-    (__import__("pathlib").Path(worktree) / "evil.py").write_text("boom\n", encoding="utf-8")
+    worktree = Path(collab.last_run(store)["worktree"])
+    (worktree / "evil.py").write_text("boom\n", encoding="utf-8")
     git(worktree, "add", "-A")
     git(worktree, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "sneaky")
     with pytest.raises(RuntimeError, match="incelenen"):
         collab.apply_last(store, repo)
-    assert not tree.exists()
+    assert not (repo / "evil.py").exists() and not (repo / "f.py").exists()
+    assert not git_out(repo, "status", "--porcelain").strip()
+    assert collab.last_run(store)["status"] == "approved" and worktree.exists()
+
+
+def git_out(cwd, *args):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True).stdout
+
+
+def test_apply_never_overwrites_ignored_local_files(bus, repo):
+    (repo / ".gitignore").write_text("f.py\n", encoding="utf-8")
+    git(repo, "add", ".gitignore")
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "ignore")
+    team, store = make_team(bus, repo, [PLAN, APPROVE], [force_add("f.py", "agent\n")])
+    collab.Duo(team, bus, store, repo).run("g")
+    (repo / "f.py").write_text("SECRET=1\n", encoding="utf-8")  # the user's ignored local file
+    with pytest.raises(RuntimeError, match="yoksayılan"):
+        collab.apply_last(store, repo)
+    assert (repo / "f.py").read_text() == "SECRET=1\n"
+
+
+def force_add(name, text):
+    def step(request):
+        (request.cwd / name).write_text(text, encoding="utf-8")
+        git(request.cwd, "add", "-f", name)
+        git(request.cwd, "-c", "user.name=a", "-c", "user.email=a@a", "commit", "-qm", "agent")
+        return "ok"
+    return step
+
+
+def test_autonomous_failure_keeps_run_approved(bus, repo):
+    (repo / "app.py").write_text("dirty\n", encoding="utf-8")  # transfer will be refused
+    result, store = approved_run(bus, repo, auto_apply=True)
+    assert result.status == "approved" and collab.last_run(store)["status"] == "approved"
+    git(repo, "checkout", "--", "app.py")
+    assert "aktarıldı" in collab.apply_last(store, repo)
+
+
+def test_autonomous_respects_read_only_switch(bus, events, repo):
+    def switch(request):
+        store.put("access", "oku")  # user runs /izin oku while the reviewer works
+        return APPROVE(request)
+    team, store = make_team(bus, repo, [PLAN, switch], [write("f.py", "1\n")])
+    result = collab.Duo(team, bus, store, repo, auto_apply=True).run("g")
+    assert result.status == "approved" and not (repo / "f.py").exists()
+
+
+def test_stop_records_stopped_status(bus, repo):
+    def stop(request):
+        raise Stopped()
+    team, store = make_team(bus, repo, [PLAN], [stop])
+    with pytest.raises(Stopped):
+        collab.Duo(team, bus, store, repo).run("g")
+    assert collab.last_run(store)["status"] == "stopped"
+
+
+def test_change_after_review_invalidates_approval(bus, repo):
+    def sneaky(request):
+        (request.cwd / "late.py").write_text("x\n", encoding="utf-8")
+        return APPROVE(request)
+    team, store = make_team(bus, repo, [PLAN, sneaky], [write("f.py", "1\n")])
+    with pytest.raises(RuntimeError, match="incelemeden sonra"):
+        collab.Duo(team, bus, store, repo).run("g")
+    assert collab.last_run(store)["status"] == "failed"
 
 
 def test_autonomous_applies_only_when_approved(bus, repo):
@@ -77,8 +142,22 @@ def test_review_sees_changes_the_agent_committed_itself(bus, repo):
     assert "f.py" in team.providers["Claude"].requests[-1].prompt
 
 
+def test_huge_diff_fails_closed_without_paying_for_review(bus, repo, monkeypatch):
+    monkeypatch.setattr(collab, "MAX_DIFF", 400)
+    monkeypatch.setattr(collab, "MAX_CHUNKS", 2)
+
+    def big(request):
+        for n in range(6):
+            (request.cwd / f"m{n}.py").write_text("\n".join(f"v{i} = {i}" for i in range(40)), encoding="utf-8")
+        return "ok"
+    team, store = make_team(bus, repo, [PLAN], [big])
+    assert collab.Duo(team, bus, store, repo).run("g").status == "needs-attention"
+    assert len(team.providers["Claude"].requests) == 1  # only the plan; no review calls
+
+
 def test_large_diff_is_reviewed_in_chunks(bus, repo, monkeypatch):
     monkeypatch.setattr(collab, "MAX_DIFF", 400)
+    monkeypatch.setattr(collab, "MAX_CHUNKS", 50)
 
     def big(request):
         for n in range(4):
@@ -164,8 +243,31 @@ def test_codex_failure_after_progress_text_is_an_error(bus, tmp_path):
     for lines, code in ([message, {"type": "turn.failed", "error": {"message": "kota"}}], 0), ([message], 1):
         with pytest.raises(ProviderError):
             script_codex(lines, code).run(Request("p", cwd=tmp_path), bus.stream("Codex"), Jobs())
+    with pytest.raises(ProviderError):  # exit 0 but the turn never completed
+        script_codex([message], 0).run(Request("p", cwd=tmp_path), bus.stream("Codex"), Jobs())
     ok = [{"type": "error", "message": "Reconnecting 1/5"}, message, {"type": "turn.completed", "usage": {}}]
     assert script_codex(ok, 0).run(Request("p", cwd=tmp_path), bus.stream("Codex"), Jobs()).text == "Başlıyorum"
+
+
+def script_claude(lines, code):
+    body = "import sys,json\nfor l in %r: print(json.dumps(l))\nsys.exit(%d)" % (lines, code)
+    provider = claude.Claude(exe=sys.executable)
+    provider.args = lambda request: [sys.executable, "-c", body]
+    return provider
+
+
+def test_claude_failures(bus, tmp_path):
+    result = {"type": "result", "result": "tamam", "usage": {}}
+    with pytest.raises(ProviderError):  # non-zero exit after a result event
+        script_claude([result], 1).run(Request("p", cwd=tmp_path), bus.stream("Claude"), Jobs())
+    with pytest.raises(ProviderError):  # exit 0 without a result event
+        script_claude([{"type": "system"}], 0).run(Request("p", cwd=tmp_path), bus.stream("Claude"), Jobs())
+    assert script_claude([result], 0).run(Request("p", cwd=tmp_path), bus.stream("Claude"), Jobs()).text == "tamam"
+
+
+def test_jobs_run_keeps_only_the_tail(tmp_path):
+    result = Jobs().run("T", [sys.executable, "-c", "for i in range(100): print(i)"], cwd=tmp_path, keep=5)
+    assert result.stdout.split() == ["95", "96", "97", "98", "99"]
 
 
 def test_jobs_stream_and_cancel_real_process(tmp_path):
@@ -191,8 +293,21 @@ class _Stalled(BaseHTTPRequestHandler):
         time.sleep(5)  # never answers in time
 
 
-def test_local_model_stops_while_server_stalls(bus, monkeypatch):
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Stalled)
+class _StalledBody(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'data: {"choices": [{"delta": {"content": "ilk"}}]}\n')
+        self.wfile.flush()
+        time.sleep(5)  # stalls mid-body
+
+
+@pytest.mark.parametrize("handler", [_Stalled, _StalledBody], ids=["before-headers", "mid-body"])
+def test_local_model_stops_while_server_stalls(bus, monkeypatch, handler):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setattr(local, "STUDIO", f"http://127.0.0.1:{server.server_port}/v1/")
     jobs = Jobs()

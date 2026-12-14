@@ -22,6 +22,7 @@ from .team import Team
 
 OTHER = {"Claude": "Codex", "Codex": "Claude"}
 MAX_DIFF = 50000
+MAX_CHUNKS = 4  # review calls per reviewer per round
 
 
 def extract_json(text: str) -> dict | None:
@@ -130,6 +131,8 @@ Diğer görevler: {others}
 Yalnızca bu klasörde çalış. İş bitince şu testleri çalıştır: {tests}
 Sonunda kısa rapor ver: ne değişti, test sonucu ne oldu, kalan risk ne."""
 
+NO_TESTS = "hiçbiri (komut çalıştırma iznin yok; testleri Codex çalıştıracak)"
+
 FIX_PROMPT = """Hedef: {goal}
 {reviewer} kodunu inceledi ve düzeltme istedi:
 {issues}
@@ -213,7 +216,23 @@ class Duo:
             self.post(run_id, "Sistem", "Ekip", record["status"],
                       f"Çalışma yarıda kaldı. Çalışma kopyası incelemen için bırakıldı: {tree}\nDal: {branch}")
             raise
+        if result.status == "approved" and self.auto_apply:
+            self.autoapply(result)
         return result
+
+    def autoapply(self, result: DuoResult) -> None:
+        """Transfer an approved run. Any failure leaves the run approved so /uygula can retry later."""
+        try:
+            self.team.jobs.check()
+            if self.store.get("access") == "oku":
+                self.bus.say("Uyarı", "Salt okunur moda geçildiği için otomatik aktarım yapılmadı.", "Otonom")
+                return
+            self.bus.say("Sistem", apply_last(self.store, self.project), "Otonom")
+            result.status = "applied"
+        except Exception as exc:
+            name = "durduruldu" if exc.__class__.__name__ == "Stopped" else str(exc)
+            self.bus.say("Uyarı", f"Otomatik aktarım yapılmadı: {name}\nÇalışma onaylı duruyor; /uygula ile tekrar dene.",
+                         "Otonom")
 
     def _run(self, task: str, context: str, record: dict, tree: Path, branch: str, base: str) -> DuoResult:
         jobs = self.team.jobs
@@ -243,7 +262,7 @@ class Duo:
             if verdict["approved"]:
                 record["status"] = "approved"
                 break
-            if round_no > self.max_rounds:
+            if round_no > self.max_rounds or verdict.get("too_large"):
                 record["status"] = "needs-attention"
                 break
             reports = self.fix(run_id, plan, verdict, tree, round_no)
@@ -259,6 +278,7 @@ class Duo:
                 "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "--allow-empty",
                 "-m", f"Obliterated DUO: {plan.goal[:60]}", "-m", plan.summary())
             record["tree"] = reviewed
+            record["commit"] = git(tree, "rev-parse", "HEAD").strip()
             patch = git(tree, "diff", f"{base}..HEAD")
             runs = config.DATA / "runs"
             runs.mkdir(parents=True, exist_ok=True)
@@ -266,13 +286,6 @@ class Duo:
             path.write_text(patch, encoding="utf-8")
             result.diff_path = record["diff"] = str(path)
         self.save(record)
-        if record["status"] == "approved" and self.auto_apply:
-            jobs.check()
-            if self.store.get("access") == "oku":
-                self.bus.say("Uyarı", "Salt okunur moda geçildiği için otomatik aktarım yapılmadı.", "Otonom")
-            else:
-                self.bus.say("Sistem", apply_last(self.store, self.project), "Otonom")
-                result.status = "applied"
         return result
 
     def build(self, run_id: str, plan: Plan, tree: Path) -> dict[str, str]:
@@ -292,7 +305,7 @@ class Duo:
                 self.post(run_id, "Claude", owner, f"görev {task.id}", f"{task.title}\n{task.detail}".strip())
                 prompt = BUILD_PROMPT.format(goal=plan.goal, id=task.id, title=task.title, detail=task.detail or "-",
                                              files=", ".join(task.files) or "gerektiği kadar", others=others,
-                                             tests=tests)
+                                             tests=tests if owner == "Codex" else NO_TESTS)
                 report = self.team.ask(owner, prompt, cwd=tree, label=f"Uygulama {task.id}").text
                 self.post(run_id, owner, OTHER[owner], f"rapor {task.id}", report[:4000])
                 done[task.id] = f"{owner} ({task.id}): {report[:3000]}"
@@ -315,6 +328,11 @@ class Duo:
         authors = {t.owner for t in plan.tasks}
         reviewers = [OTHER[a] for a in sorted(authors)]  # each author is reviewed by the other agent
         chunks = split_diff(diff, MAX_DIFF)  # every hunk is shown to the reviewer; nothing is cut off
+        if len(chunks) > MAX_CHUNKS:  # too big to review at a sane cost: fail closed instead of paying for it
+            summary = (f"Diff çok büyük ({len(diff):,} karakter, {len(chunks)} parça). Otomatik inceleme yapılmadı; "
+                       "/fark ile kendin incele.")
+            self.post(run_id, "Sistem", "Ekip", "inceleme atlandı", summary)
+            return {"approved": False, "too_large": True, "summary": summary, "issues": []}
         verdicts = []
         for reviewer in reviewers:
             for number, chunk in enumerate(chunks, 1):
@@ -347,7 +365,7 @@ class Duo:
             self.bus.phase(f"{owner} düzeltiyor • tur {round_no}")
             text = "\n".join(f"- [{i['severity']}] {i.get('file', '')}: {i['detail']}" for i in issues)
             prompt = FIX_PROMPT.format(goal=plan.goal, reviewer=OTHER[owner], issues=text,
-                                       tests=", ".join(plan.tests) or "uygun testler")
+                                       tests=(", ".join(plan.tests) or "uygun testler") if owner == "Codex" else NO_TESTS)
             report = self.team.ask(owner, prompt, cwd=tree, label=f"Düzeltme • tur {round_no}").text
             self.post(run_id, owner, OTHER[owner], f"düzeltme raporu {round_no}", report[:4000])
             reports[owner] = f"{owner} düzeltme: {report[:3000]}"
@@ -422,10 +440,19 @@ def apply_last(store: Store, project: Path) -> str:
     if git(project, "status", "--porcelain", "--untracked-files=no").strip():
         raise RuntimeError("Projede commit'lenmemiş veya hazırlanmış değişiklikler var. Önce commit'le ya da stash'le, "
                            "sonra /uygula.")
-    head_tree = git(project, "rev-parse", f"{branch}^{{tree}}", check=False).strip()
-    if record.get("tree") and head_tree != record["tree"]:
+    commit = record.get("commit") or git(project, "rev-parse", branch).strip()
+    if git(project, "rev-parse", branch, check=False).strip() != commit or (
+            record.get("tree") and git(project, "rev-parse", f"{commit}^{{tree}}").strip() != record["tree"]):
         raise RuntimeError(f"{branch} dalı incelenen halinden farklı. Güvenlik için aktarılmadı.")
-    merge = git_run(project, "merge", "--squash", branch)
+    incoming = git(project, "diff", "--name-only", "--no-renames", "HEAD", commit).splitlines()
+    tracked = set(git(project, "ls-files").splitlines())
+    occupied = [p for p in incoming if p not in tracked and (project / p).exists()]
+    if occupied:  # untracked or ignored local files (configs, secrets) would be overwritten
+        raise RuntimeError("Aktarım projedeki izlenmeyen/yoksayılan dosyaların üzerine yazacaktı:\n" + "\n".join(occupied[:20]))
+    # Merge the exact reviewed commit. A squash creates no commit, but conflict handling needs an identity,
+    # and many machines have none configured.
+    merge = git_run(project, "-c", "user.name=Obliterated", "-c", "user.email=obliterated@localhost",
+                    "merge", "--squash", "--no-overwrite-ignore", commit)
     if merge.returncode:
         conflicted = git(project, "diff", "--name-only", "--diff-filter=U").strip()
         detail = (merge.stdout + merge.stderr)[-1500:]

@@ -30,7 +30,8 @@ class Team:
         else:
             model = model if model is not None else self.store.get("model_" + actor)
         system = persona.system_for(actor, self.store.flag("persona", True), self.store.get("role_" + actor))
-        request = Request(prompt, cwd or self.project, readonly or self.store.get("access") == "oku", model or "",
+        # resolve() expands Windows 8.3 short names (KURODM~1); Claude's permission check rejects them
+        request = Request(prompt, Path(cwd or self.project).resolve(), readonly or self.store.get("access") == "oku", model or "",
                           system, history or [], web, self.store.flag("tasarruf", True))
         self.bus.agent(actor, label or "çalışıyor")
         stream = self.bus.stream(actor, label)

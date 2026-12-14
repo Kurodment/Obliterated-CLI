@@ -32,7 +32,11 @@ def test_claude_args_readonly_and_write():
     ro = provider.args(Request("p", cwd=".", readonly=True, system="S"))
     assert "plan" in ro and "--tools" in ro and ro[ro.index("--append-system-prompt") + 1] == "S"
     rw = provider.args(Request("p", cwd=".", model="opus"))
-    assert "acceptEdits" in rw and "--allowedTools" in rw and rw[rw.index("--model") + 1] == "opus"
+    assert "acceptEdits" in rw and rw[rw.index("--model") + 1] == "opus"
+    # write mode must restrict the *available* tools and never offer a shell (no sandbox on Windows)
+    tools = rw[rw.index("--tools") + 1].split(",")
+    assert "Bash" not in tools and "PowerShell" not in tools and "Edit" in tools
+    assert "--allowedTools" not in rw
     assert "--strict-mcp-config" in rw
     assert "--strict-mcp-config" not in provider.args(Request("p", cwd=".", lean=False))
 

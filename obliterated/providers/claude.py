@@ -10,9 +10,10 @@ from ..procs import Jobs
 from .base import ProviderError, Reply, Request
 
 READONLY_TOOLS = "Read,Grep,Glob,WebSearch,WebFetch"
-# In -p mode acceptEdits allows file edits only. Claude Code has no sandbox on Windows, so Claude gets no
-# general code execution (python, npm run, ...): only read-only git commands. Tests run in Codex's sandbox.
-WRITE_EXTRA = ["Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)"]
+# Claude Code has no sandbox on Windows. `--tools` limits which tools exist at all (unlike --allowedTools,
+# which only pre-approves and can be widened by settings files), so write mode gets file tools and no shell.
+# Tests and commands run in Codex's sandbox instead.
+WRITE_TOOLS = "Read,Edit,Write,MultiEdit,Grep,Glob"
 
 
 def short_tool(name: str, data: dict) -> str:
@@ -66,10 +67,7 @@ class Claude:
     def args(self, request: Request) -> list:
         args = [self.exe, "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
                 "--permission-mode", "plan" if request.readonly else "acceptEdits"]
-        if request.readonly:
-            args += ["--tools", READONLY_TOOLS]
-        else:
-            args += ["--allowedTools", *WRITE_EXTRA]
+        args += ["--tools", READONLY_TOOLS if request.readonly else WRITE_TOOLS]
         if request.lean:
             # Measured: a trivial call drops from ~60k context tokens ($0.49) to ~8k ($0.03).
             args += ["--strict-mcp-config", "--setting-sources", "project", "--disable-slash-commands"]

@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 LOCALAPPDATA = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
-DATA = Path(os.environ.get("OBLITERATED_DATA", LOCALAPPDATA / "Obliterated"))
+DATA = Path(os.environ.get("OBLITERATED_DATA", LOCALAPPDATA / "Obliterated")).resolve()  # long path, no 8.3 names
 CLODEX_HOME = Path(os.environ.get("CLODEX_HOME", LOCALAPPDATA / "Programs/Clodex"))
 DEMO = Path(os.environ.get("OBLITERATED_DEMO", DATA / "Demo"))
 WORKTREES = DATA / "worktrees"
