@@ -121,7 +121,7 @@ Rules:
   with no pipes, chaining or redirection.
 - Do not add review tasks: review is a separate automatic step.
 - Write goal, titles and details in English.
-Return exactly one JSON block in this shape:
+{tools}Return exactly one JSON block in this shape:
 ```json
 {{"goal": "...", "tasks": [{{"id": "T1", "owner": "Codex", "title": "...", "detail": "...", "files": ["..."]}}],
  "tests": ["..."], "notes": "..."}}
@@ -133,7 +133,7 @@ Your task ({id}): {title}
 Details: {detail}
 Files you own: {files}
 Other tasks: {others}
-Work only inside this folder. When done, run these tests: {tests}
+{earlier}Work only inside this folder. When done, run these tests: {tests}
 Finish with a short report in English: what changed, test results, remaining risks."""
 
 NO_TESTS = "none (you cannot run commands; Codex runs the tests)"
@@ -188,11 +188,12 @@ class Duo:
         status = [line for line in git(self.project, "status", "--porcelain").splitlines() if line.strip()]
         changed = [line[3:] for line in status]
         if changed:
-            kind = ("izlenmeyen dosyalar" if all(line.startswith("??") for line in status)
-                    else "commit'lenmemiş değişiklikler")
+            untracked = all(line.startswith("??") for line in status)
+            kind = "izlenmeyen dosyalar" if untracked else "commit'lenmemiş değişiklikler"
             names = ", ".join(changed[:5]) + (f" (+{len(changed) - 5})" if len(changed) > 5 else "")
             self.bus.say("Uyarı", f"Projede {kind} var: {names}\nEkip son commit üzerinden çalışır; bunları görmez. "
-                         "Gerekliyse /kaydet ile commit'le.", "DUO")
+                         + ("Ekibin görmesi gerekiyorsa git add ile ekleyip /kaydet ile commit'le."
+                            if untracked else "Gerekliyse /kaydet ile commit'le."), "DUO")
         base = git(self.project, "rev-parse", "HEAD").strip()
         path = worktree_root(self.project) / run_id
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -207,6 +208,17 @@ class Duo:
         Diffing against `base` (not HEAD) includes commits an agent made itself."""
         git(tree, "add", "-A")
         return git(tree, "diff", "--cached", "--stat", "--patch", base), git(tree, "write-tree").strip()
+
+    def tools_note(self) -> str:
+        """Tell the planner which agent can reach which MCP server, so live-tool work goes to the right owner."""
+        servers = {actor: list(self.team.mcp_for(actor)) for actor in OTHER}
+        if not any(servers.values()):
+            return ""
+        have = "; ".join(f"{actor}: {', '.join(names) or 'none'}" for actor, names in servers.items())
+        return (f"- MCP servers each agent can use: {have}. Give MCP work only to an agent that has the server.\n"
+                "- MCP tools act outside this repository (for example live in Roblox Studio); those changes do not "
+                "appear in the diff. Never create repository files just to produce a diff. If the request is "
+                "entirely MCP work, use one task, or two at most (e.g. a dry run, then the change), for one owner.\n")
 
     def save(self, record: dict) -> None:
         self.store.put("last_duo", json.dumps(record, ensure_ascii=False))
@@ -256,7 +268,8 @@ class Duo:
         run_id = record["run"]
         # 1. Plan
         self.bus.phase("Claude planlıyor")
-        prompt = PLAN_PROMPT.format(task=task, context=("Context:\n" + context + "\n\n") if context else "")
+        prompt = PLAN_PROMPT.format(task=task, context=("Context:\n" + context + "\n\n") if context else "",
+                                    tools=self.tools_note())
         plan = Plan.parse(self.team.ask("Claude", prompt, readonly=True, cwd=tree, label="Plan", audience="team").text,
                           task)
         self.post(run_id, "Claude", "Codex", "plan", plan.summary())
@@ -371,6 +384,8 @@ class Duo:
                       and not set.intersection(*files.values()))
         tests = ", ".join(plan.tests) or "projede uygun test varsa"
 
+        finished: dict[str, str] = {}  # reports of finished tasks, visible to the tasks that run after them
+
         def work(owner: str) -> dict[str, str]:
             done = {}
             for task in queues[owner]:
@@ -379,10 +394,12 @@ class Duo:
                 self.post(run_id, "Claude", owner, f"görev {task.id}", f"{task.title}\n{task.detail}".strip())
                 prompt = BUILD_PROMPT.format(goal=plan.goal, id=task.id, title=task.title, detail=task.detail or "-",
                                              files=", ".join(task.files) or "gerektiği kadar", others=others,
+                                             earlier=("Reports of finished tasks:\n" + "\n".join(
+                                                 v[:1500] for v in list(finished.values())) + "\n") if finished else "",
                                              tests=tests if owner == "Codex" else NO_TESTS)
                 report = self.team.ask(owner, prompt, cwd=tree, label=f"Uygulama {task.id}", audience="team").text
                 self.post(run_id, owner, OTHER[owner], f"rapor {task.id}", report[:4000])
-                done[task.id] = f"{owner} ({task.id}): {report[:3000]}"
+                done[task.id] = finished[task.id] = f"{owner} ({task.id}): {report[:3000]}"
             return done
 
         if concurrent:

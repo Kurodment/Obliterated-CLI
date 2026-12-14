@@ -77,3 +77,35 @@ def test_meter_separates_cached_tokens(repo):
     store.meter("Codex", {"input_tokens": 188760, "output_tokens": 1079, "cached_tokens": 179968})
     assert store.totals() == (8792, 1079, 179968)
     assert "8,792 yeni giriş (+179,968 önbellek)" in store.stats()
+
+
+def test_short_question_does_not_start_duo(bus, events, repo):
+    from obliterated.controller import is_question
+    assert is_question("sorun ne") and is_question("neden boş çıktı?") and is_question("bu çalışıyor mu")
+    assert not is_question("yol paketindeki ağaçları kaldır, oyunu takılmasın diye basit bir yolla yap")
+    c = Controller(bus, repo, fake_team_factory({"Claude": [lambda r: "Studio'daki iş farkta görünmez."],
+                                                 "Codex": [], "Yerel": []}))
+    c.submit("sorun ne")
+    from test_controller import wait_idle
+    wait_idle(c)
+    request = c.team.providers["Claude"].requests[0]
+    assert request.readonly and "sorun ne" in request.prompt
+    assert not any(e.kind == "board" for e in events)  # no DUO run, no worktree
+
+
+def test_planner_hears_about_mcp_and_tasks_share_reports(bus, repo, no_user_agent_config):
+    from test_collab import make_team, reply
+    from obliterated import collab
+    write_configs(no_user_agent_config)
+    plan = {"goal": "trees", "tasks": [{"id": "T1", "owner": "Codex", "title": "dry run"},
+                                       {"id": "T2", "owner": "Codex", "title": "remove"}]}
+    team, store = make_team(bus, repo, [reply(plan)],
+                            [lambda r: "T1 found 1788 trees under Workspace.Florida Roads", lambda r: "moved"])
+    store.put("mcp", json.dumps({"Roblox_Studio": ["Codex"]}))
+    result = collab.Duo(team, bus, store, repo).run("ağaçları kaldır")
+    assert result.status == "empty"
+    planner = team.providers["Claude"].requests[0].prompt
+    assert "Codex: Roblox_Studio" in planner and "do not appear in the diff" in planner
+    second = team.providers["Codex"].requests[1].prompt
+    assert "1788 trees" in second  # T2 sees T1's result
+    assert team.providers["Codex"].requests[0].mcp == {"Roblox_Studio": ROBLOX}

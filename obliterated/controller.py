@@ -212,6 +212,8 @@ class Controller:
                 raise ValueError(f"{key} komutundan sonra ne yapılacağını yaz.")
         elif key.startswith("/"):
             raise ValueError("Komut bulunamadı. /yardım ile komutları aç.")
+        elif mode == "duo" and is_question(line):
+            mode = "/soru"  # a short question in the default mode must not start a whole DUO run
         self.start(mode, line)
 
     def intervene(self, actors: tuple[str, ...], note: str) -> None:
@@ -229,7 +231,7 @@ class Controller:
 
     # ------------------------------------------------------------------ jobs
     def start(self, mode: str, line: str) -> None:
-        self.channel = {"/otonom": "duo", "/web": "codex"}.get(mode, mode if mode in MODES else None)
+        self.channel = {"/otonom": "duo", "/web": "codex", "/soru": "claude"}.get(mode, mode if mode in MODES else None)
         self.team.reset()
         self.busy = True
         self.started = time.monotonic()
@@ -281,6 +283,10 @@ class Controller:
             if self.store.get("access") == "oku":
                 raise ValueError("Salt okunur moddasın. /izin yaz ile aç.")
             return self.bus.say("Sistem", tools.shell(team.jobs, self.project, line), "/terminal")
+        if mode == "/soru":
+            reply = team.ask("Claude", self.task_text(line), readonly=True, label="Soru (DUO başlatılmadı)")
+            self.context += ["Sen: " + line[:1800], "Claude: " + reply.text[:1800]]
+            return
         if mode == "/web":
             team.ask("Codex", "Search the web, summarize briefly and give the source links. Topic: " + line,
                      readonly=True, web=True, label="Web")
@@ -323,10 +329,13 @@ class Controller:
             duo = collab.Duo(team, self.bus, self.store, self.project,
                              max_rounds=max(rounds, 3) if mode == "/otonom" else rounds, auto_apply=mode == "/otonom")
             result = duo.run(task)
+            mcp_note = ("Hiç dosya değişmedi. MCP ile yapılan işler (ör. Studio'daki değişiklikler) farkta görünmez; "
+                        "sonuç yukarıdaki ajan raporlarında, değişikliği Studio'da kontrol et.")
             text = {"approved": "Ekip onayladı. /fark ile incele, /uygula ile projeye aktar.",
                     "applied": "Ekip onayladı ve değişiklikler projeye aktarıldı.",
                     "needs-attention": "Düzeltme turları bitti, açık sorun kaldı. /fark ile bak; istersen /uygula.",
-                    "empty": "Hiç dosya değişmedi."}.get(result.status, result.status)
+                    "empty": mcp_note if any(team.mcp_for(a) for a in ("Claude", "Codex"))
+                    else "Hiç dosya değişmedi."}.get(result.status, result.status)
             self.bus.say("Sistem", text + (f"\n{result.summary}" if result.summary else ""), "DUO sonucu")
             self.context.append(f"DUO sonucu: {result.status} {result.summary[:600]}")
         elif mode == "paralel":
@@ -582,6 +591,15 @@ class Controller:
             else:
                 bus.publish(Event("board", step[1], step[4], step[3],
                                   meta={"sender": step[1], "to": step[2], "topic": step[3], "restored": True}))
+
+
+QUESTION_WORDS = ("ne", "neden", "niye", "nasıl", "nerede", "hangi", "kim", "mi", "mı", "mu", "mü", "what", "why", "how")
+
+
+def is_question(line: str) -> bool:
+    """A question or a very short remark: answered by one agent, not built by a whole DUO run."""
+    words = line.lower().rstrip(" ?!.").split()
+    return line.rstrip().endswith("?") or len(words) <= 3 or (len(words) <= 6 and words[-1] in QUESTION_WORDS)
 
 
 def root_for(path: Path) -> Path:
