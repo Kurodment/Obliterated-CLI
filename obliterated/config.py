@@ -9,7 +9,7 @@ from pathlib import Path
 LOCALAPPDATA = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
 DATA = Path(os.environ.get("OBLITERATED_DATA", LOCALAPPDATA / "Obliterated")).resolve()  # long path, no 8.3 names
 CLODEX_HOME = Path(os.environ.get("CLODEX_HOME", LOCALAPPDATA / "Programs/Clodex"))
-DEMO = Path(os.environ.get("OBLITERATED_DEMO", DATA / "Demo"))
+DEMO = Path(os.environ.get("OBLITERATED_DEMO", DATA / "Demo")).resolve()
 WORKTREES = DATA / "worktrees"
 
 # Variables set by host apps (Codex desktop, Claude Code) that must not leak into child agents.
