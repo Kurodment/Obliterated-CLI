@@ -94,7 +94,10 @@ class _Ollama(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b'{"version":"test"}')
+        if self.path.endswith("/ps"):  # model loaded with 25% of it on the CPU
+            self.wfile.write(b'{"models":[{"name":"m:latest","size":1000,"size_vram":750}]}')
+        else:
+            self.wfile.write(b'{"version":"test"}')
 
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -119,3 +122,34 @@ def test_local_ollama_streams(bus, monkeypatch):
     assert reply.text == "Selam" and reply.usage == {"input_tokens": 4, "output_tokens": 2}
     sent = server.payloads[0]
     assert sent["options"]["num_ctx"] == 4096 and sent["messages"][0]["role"] == "system" and sent["stream"]
+
+
+def test_local_context_is_automatic_by_default_and_offload_is_reported(bus, events, monkeypatch):
+    server = HTTPServer(("127.0.0.1", 0), _Ollama)
+    server.payloads = []
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(local, "OLLAMA", f"http://127.0.0.1:{server.server_port}/api/")
+    try:
+        local.Local().run(Request("selam", cwd=".", model="m:latest"), bus.stream("Yerel"), Jobs())
+    finally:
+        server.shutdown()
+    assert "options" not in server.payloads[0]  # Ollama sizes the context to the free GPU memory
+    assert any(e.kind == "stream.tool" and "%25" in e.body for e in events)
+
+
+def test_start_ollama_uses_tray_app_without_console_windows(tmp_path, monkeypatch):
+    exe = tmp_path / "ollama.exe"
+    exe.write_text("")
+    (tmp_path / "ollama app.exe").write_text("")
+    launched = []
+    monkeypatch.setattr(local.config, "find_ollama", lambda: exe)
+    monkeypatch.setattr(local, "ollama_running", lambda: bool(launched))
+    monkeypatch.setattr(local.subprocess, "Popen", lambda args, **kw: launched.append((args, kw)))
+    assert local.start_ollama(wait=1)
+    assert launched[0][0] == [str(tmp_path / "ollama app.exe")]
+    (tmp_path / "ollama app.exe").unlink()
+    launched.clear()
+    assert local.start_ollama(wait=1)
+    args, kw = launched[0]
+    assert args[1:] == ["serve"]
+    assert not kw["creationflags"] & getattr(local.subprocess, "DETACHED_PROCESS", 0x8)  # detached = flashing windows

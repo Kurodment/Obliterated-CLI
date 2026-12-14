@@ -20,7 +20,7 @@ from .base import ProviderError, Reply, Request
 
 OLLAMA = "http://127.0.0.1:11434/api/"
 STUDIO = "http://127.0.0.1:1234/v1/"
-DEFAULT_CTX = 8192
+DEFAULT_CTX = 4096  # only used to budget the history we send
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -66,15 +66,23 @@ def ollama_running() -> bool:
         return False
 
 
-def start_ollama(wait: float = 20) -> bool:
-    """Start `ollama serve` in the background when it is installed but not running."""
+def start_ollama(wait: float = 30) -> bool:
+    """Start Ollama when it is installed but not running.
+
+    Prefers the official tray app, which runs the server without windows. The fallback `ollama serve` gets a
+    hidden console (CREATE_NO_WINDOW, *not* DETACHED_PROCESS): a detached server has no console, so every
+    helper it spawns (GPU discovery, model runners) opens its own flashing console window."""
     if ollama_running():
         return True
     exe = config.find_ollama()
     if not exe:
         return False
-    subprocess.Popen([str(exe), "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     stdin=subprocess.DEVNULL, creationflags=NO_WINDOW | getattr(subprocess, "DETACHED_PROCESS", 0))
+    tray = exe.parent / "ollama app.exe"
+    if tray.exists():
+        subprocess.Popen([str(tray)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    else:
+        subprocess.Popen([str(exe), "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
         if ollama_running():
@@ -172,7 +180,13 @@ def _abort(holder: dict) -> None:
             pass
 
 
-def _lines(url: str, payload: dict, studio: bool, jobs: Jobs, actor: str):
+WAIT_NOTES = ((15, "model yükleniyor veya istemi işliyor…"),
+              (90, "hâlâ ilk kelime yok. GPU belleği dolu olabilir: model ekran kartına sığmayınca Windows taşan kısmı "
+                   "sistem RAM'ine iter ve her şey çok yavaşlar. GPU kullanan uygulamaları kapat, daha küçük bir model "
+                   "veya quant seç ya da Ctrl+X ile durdur."))
+
+
+def _lines(url: str, payload: dict, studio: bool, jobs: Jobs, actor: str, on_wait=None):
     """Yield response lines. The blocking HTTP work runs in a helper thread so a stop request takes
     effect within ~0.2 s; _abort() closes the socket handle, which interrupts header and body reads."""
     box: queue.Queue = queue.Queue(maxsize=512)
@@ -222,13 +236,18 @@ def _lines(url: str, payload: dict, studio: bool, jobs: Jobs, actor: str):
 
     thread = threading.Thread(target=reader, daemon=True, name="obliterated-local-reader")
     thread.start()
+    started = time.monotonic()
+    notes = list(WAIT_NOTES)
     try:
         while True:
             jobs.check(actor)
             try:
                 item = box.get(timeout=0.2)
             except queue.Empty:
+                if on_wait and notes and time.monotonic() - started >= notes[0][0]:
+                    on_wait(notes.pop(0)[1])
                 continue
+            notes = []  # data is flowing
             if item is _END:
                 return
             if isinstance(item, BaseException):
@@ -254,11 +273,24 @@ def trim_history(history: list[dict], ctx: int, keep: int = 24) -> list[dict]:
     return kept[::-1]
 
 
+def offload_note(model: str) -> str:
+    """Return a warning when Ollama could not put the whole model on the GPU."""
+    try:
+        for entry in get_json("ps").get("models", []):
+            if entry.get("name") == model and entry.get("size") and entry.get("size_vram") is not None:
+                share = 1 - entry["size_vram"] / entry["size"]
+                if share > 0.02:
+                    return f"modelin %{share * 100:.0f} kadarı GPU'ya sığmadı ve işlemcide çalışıyor; yavaş olabilir"
+    except (ProviderError, ValueError, TypeError, ZeroDivisionError):
+        pass
+    return ""
+
+
 class Local:
     name = "Yerel"
 
-    def __init__(self, ctx: int = DEFAULT_CTX) -> None:
-        self.ctx = ctx
+    def __init__(self, ctx: int = 0) -> None:
+        self.ctx = ctx  # 0: let Ollama size the context to the free GPU memory
 
     def available(self) -> bool:
         return bool(installed()) or ollama_running()
@@ -268,19 +300,23 @@ class Local:
             raise ProviderError("Yerel model seçilmedi. /model ile seç.")
         studio = request.model.startswith("LM/")
         messages = ([{"role": "system", "content": request.system}] if request.system else [])
-        messages += trim_history(request.history, self.ctx) + [{"role": "user", "content": request.prompt}]
+        messages += trim_history(request.history, self.ctx or DEFAULT_CTX) + [{"role": "user", "content": request.prompt}]
         if studio:
             url = STUDIO + "chat/completions"
             payload = {"model": request.model[3:], "messages": messages, "stream": True,
                        "stream_options": {"include_usage": True}}
         else:
-            if not ollama_running() and not start_ollama():
-                raise ProviderError("Ollama başlatılamadı. Ollama uygulamasını açıp tekrar dene.")
+            if not ollama_running():
+                stream.tool("Ollama başlatılıyor…")
+                if not start_ollama():
+                    raise ProviderError("Ollama başlatılamadı. Ollama uygulamasını açıp tekrar dene.")
             url = OLLAMA + "chat"
-            payload = {"model": request.model, "messages": messages, "stream": True, "keep_alive": "5m",
-                       "think": False, "options": {"num_ctx": self.ctx}}
+            payload = {"model": request.model, "messages": messages, "stream": True, "keep_alive": "5m", "think": False}
+            if self.ctx:  # only when the user asked for one (/ayar yerel ctx N); otherwise Ollama fits it to VRAM
+                payload["options"] = {"num_ctx": self.ctx}
         usage: dict = {}
-        for line in _lines(url, payload, studio, jobs, self.name):
+        checked = studio
+        for line in _lines(url, payload, studio, jobs, self.name, on_wait=stream.tool):
             if studio:
                 if not line.startswith("data:") or line.endswith("[DONE]"):
                     continue
@@ -294,6 +330,11 @@ class Local:
                 chunk = json.loads(line)
                 if chunk.get("error"):
                     raise ProviderError(str(chunk["error"]))
+                if not checked:
+                    checked = True
+                    note = offload_note(request.model)
+                    if note:
+                        stream.tool(note)
                 stream.delta((chunk.get("message") or {}).get("content") or "")
                 if chunk.get("done"):
                     usage = {"input_tokens": chunk.get("prompt_eval_count", 0),

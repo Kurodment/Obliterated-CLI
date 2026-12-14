@@ -497,6 +497,23 @@ def test_claude_never_loads_mcp_or_hooks():
             assert args[args.index("--disallowedTools") + 1] == "mcp__*"
 
 
+def test_local_model_explains_long_waits(bus, events, monkeypatch):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Stalled)
+    server.body, server.ready, server.disconnected = False, threading.Event(), threading.Event()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(local, "STUDIO", f"http://127.0.0.1:{server.server_port}/v1/")
+    monkeypatch.setattr(local, "WAIT_NOTES", ((0.2, "yükleniyor"), (0.4, "GPU belleği dolu olabilir")))
+    jobs = Jobs()
+    threading.Timer(0.9, jobs.cancel).start()
+    try:
+        with pytest.raises(Stopped):
+            local.Local().run(Request("x", cwd=".", model="LM/m"), bus.stream("Yerel"), jobs)
+    finally:
+        server.shutdown()
+    notes = [e.body for e in events if e.kind == "stream.tool"]
+    assert notes == ["yükleniyor", "GPU belleği dolu olabilir"]
+
+
 def test_read_file_stays_inside_project(repo):
     assert "print" in tools.read_file(repo, "app.py")
     with pytest.raises(ValueError):

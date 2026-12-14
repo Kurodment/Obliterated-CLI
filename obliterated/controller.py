@@ -43,7 +43,7 @@ COMMANDS = {
     "/tasarruf": "Claude çağrılarında MCP/genel ayarları atla (~18x ucuz) • /tasarruf aç|kapa",
     "/tur": "DUO en fazla düzeltme turu • /tur 2",
     "/rol": "Ajan uzmanlığı • /rol codex test mühendisi",
-    "/ayar": "Model • /ayar claude opus • /ayar codex efor medium • /ayar yerel ctx 8192 • varsayılan",
+    "/ayar": "Model • /ayar claude opus • /ayar codex efor medium • /ayar yerel ctx otomatik|8192 • varsayılan",
     "/izin": "Ajan erişimi • /izin oku|yaz",
     "/not": "Proje notu (her göreve eklenir) • /not sil",
     "/oku": "Projedeki dosyayı göster",
@@ -434,10 +434,14 @@ class Controller:
                 text = f"Codex akıl yürütme eforu • {level}"
             elif key == "/ayar" and actor == "Yerel":
                 name, _, number = value.partition(" ")
-                if name != "ctx" or not number.isdecimal() or not 2048 <= int(number) <= 131072:
-                    raise ValueError("/ayar yerel ctx 8192  (2048–131072)")
-                store.put("local_ctx", number)
-                text = f"Yerel bağlam penceresi • {number}"
+                if name == "ctx" and number == "otomatik":
+                    store.put("local_ctx", "")
+                    text = "Yerel bağlam penceresi • otomatik (Ollama GPU belleğine göre seçer)"
+                else:
+                    if name != "ctx" or not number.isdecimal() or not 2048 <= int(number) <= 131072:
+                        raise ValueError("/ayar yerel ctx 8192 veya /ayar yerel ctx otomatik  (2048–131072)")
+                    store.put("local_ctx", number)
+                    text = f"Yerel bağlam penceresi • {number}  (büyük değer daha çok GPU belleği ister)"
             else:
                 if actor not in ("Claude", "Codex", "Yerel") or not value.strip():
                     raise ValueError(COMMANDS[key])
@@ -455,7 +459,7 @@ class Controller:
             for actor in ("Claude", "Codex"):
                 lines.append(f"{actor:7} {store.get('model_' + actor) or 'varsayılan model'}   "
                              f"{store.get('role_' + actor) or 'varsayılan rol'}")
-            lines.append(f"Yerel   {store.get('local') or 'seçilmedi'}   ctx {store.get('local_ctx', '8192')}")
+            lines.append(f"Yerel   {store.get('local') or 'seçilmedi'}   ctx {store.get('local_ctx') or 'otomatik'}")
             lines.append(f"Tasarruf {'açık' if store.flag('tasarruf', True) else 'kapalı'}   •   "
                          f"Persona {'açık' if store.flag('persona', True) else 'kapalı'}   •   "
                          f"yönlendirici {'açık' if store.flag('router') else 'kapalı'}")

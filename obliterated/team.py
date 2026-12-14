@@ -26,7 +26,7 @@ class Team:
         provider = self.providers[actor]
         if actor == "Yerel":
             model = model or self.local_model()
-            provider.ctx = int(self.store.get("local_ctx", "8192") or 8192)
+            provider.ctx = int(self.store.get("local_ctx") or 0)
         else:
             model = model if model is not None else self.store.get("model_" + actor)
         system = persona.system_for(actor, self.store.flag("persona", True), self.store.get("role_" + actor))
