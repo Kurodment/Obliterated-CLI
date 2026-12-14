@@ -362,7 +362,7 @@ def test_codex_runs_tests_after_claude_changes(bus, repo):
     test_call, review_call = team.providers["Codex"].requests
     assert not test_call.readonly and "python -m pytest -q" in test_call.prompt
     assert '"exit_code": 0' in review_call.prompt  # the reviewer sees the test result
-    assert "testleri Codex" in team.providers["Claude"].requests[1].prompt
+    assert "Codex runs the tests" in team.providers["Claude"].requests[1].prompt
 
 
 def test_validation_waits_for_late_concurrent_claude_edit(bus, repo):
@@ -409,7 +409,7 @@ def test_validation_repeats_after_claude_only_fix(bus, repo):
                             [write("f.py", "x = 1\n"), verify_final])
     assert collab.Duo(team, bus, store, repo).run("g").status == "approved"
     assert len(team.providers["Codex"].requests) == 2  # build, then tests only after Claude's fix
-    assert "testleri Codex" in team.providers["Claude"].requests[2].prompt
+    assert "Codex runs the tests" in team.providers["Claude"].requests[2].prompt
 
 
 @pytest.mark.parametrize("report", [
@@ -452,7 +452,7 @@ def test_failed_validation_gets_a_fix_and_fresh_validation(bus, repo):
         validation("python f.py", exit_code=1), APPROVE,
         write("f.py", "print('fixed')\n"), validation("python f.py"), APPROVE])
     assert collab.Duo(team, bus, store, repo).run("g").status == "approved"
-    assert "başarısız" in team.providers["Codex"].requests[2].prompt  # the fix request carries the failure
+    assert "tests failed" in team.providers["Codex"].requests[2].prompt  # the fix request carries the failure
     record = collab.last_run(store)
     assert record["validation"]["state"] == "passed" and record["validation"]["tree"] == record["tree"]
 

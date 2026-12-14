@@ -22,14 +22,16 @@ class Team:
         return self.store.get("local", "")
 
     def ask(self, actor: str, prompt: str, *, readonly: bool = False, cwd: Path | None = None, label: str = "",
-            history: list[dict] | None = None, web: bool = False, model: str | None = None) -> Reply:
+            history: list[dict] | None = None, web: bool = False, model: str | None = None,
+            audience: str = "user") -> Reply:
+        """audience: "team" when the reply goes to another agent (English), "user" when it is for the user (Turkish)."""
         provider = self.providers[actor]
         if actor == "Yerel":
             model = model or self.local_model()
             provider.ctx = int(self.store.get("local_ctx") or 0)
         else:
             model = model if model is not None else self.store.get("model_" + actor)
-        system = persona.system_for(actor, self.store.flag("persona", True), self.store.get("role_" + actor))
+        system = persona.system_for(actor, self.store.flag("persona", True), self.store.get("role_" + actor), audience)
         # resolve() expands Windows 8.3 short names (KURODM~1); Claude's permission check rejects them
         request = Request(prompt, Path(cwd or self.project).resolve(), readonly or self.store.get("access") == "oku", model or "",
                           system, history or [], web, self.store.get("effort_" + actor),

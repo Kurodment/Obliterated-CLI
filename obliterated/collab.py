@@ -110,44 +110,48 @@ class Plan:
         return "\n".join(lines)
 
 
-PLAN_PROMPT = """Sen ekibin planlayıcısısın. Görevi analiz et ve Codex ile Claude arasında paylaştır.
-Kurallar:
-- En ucuz yol: az ve net görev (en fazla 5). Uygulama işlerinin çoğu Codex'e.
-- Claude'a yalnızca mimari, arayüz metni, dokümantasyon gibi açıkça daha iyi yapacağı işleri ver.
-- Her görev için dokunacağı dosyaları "files" içinde yaz; aynı dosyaya iki sahip verme.
-- Çalıştırılacak test komutlarını "tests" içine yaz.
-- İnceleme/gözden geçirme görevi ekleme: inceleme ayrı adımda otomatik yapılır.
-Yalnızca şu biçimde tek bir JSON bloğu döndür:
+PLAN_PROMPT = """You are the team's planner. Analyse the task and split it between Codex and Claude.
+Rules:
+- Cheapest path: few, clear tasks (at most 5). Most implementation goes to Codex.
+- Give Claude only work it clearly does better: architecture, UI text, documentation.
+- List the files each task touches in "files"; never give one file to two owners.
+- Put the test commands to run in "tests".
+- Do not add review tasks: review is a separate automatic step.
+- Write goal, titles and details in English.
+Return exactly one JSON block in this shape:
 ```json
 {{"goal": "...", "tasks": [{{"id": "T1", "owner": "Codex", "title": "...", "detail": "...", "files": ["..."]}}],
  "tests": ["..."], "notes": "..."}}
 ```
-{context}Görev: {task}"""
+{context}The user's request (may be in Turkish): {task}"""
 
-BUILD_PROMPT = """Ekip hedefi: {goal}
-Senin görevin ({id}): {title}
-Ayrıntı: {detail}
-Dokunacağın dosyalar: {files}
-Diğer görevler: {others}
-Yalnızca bu klasörde çalış. İş bitince şu testleri çalıştır: {tests}
-Sonunda kısa rapor ver: ne değişti, test sonucu ne oldu, kalan risk ne."""
+BUILD_PROMPT = """Team goal: {goal}
+Your task ({id}): {title}
+Details: {detail}
+Files you own: {files}
+Other tasks: {others}
+Work only inside this folder. When done, run these tests: {tests}
+Finish with a short report in English: what changed, test results, remaining risks."""
 
-NO_TESTS = "hiçbiri (komut çalıştırma iznin yok; testleri Codex çalıştıracak)"
+NO_TESTS = "none (you cannot run commands; Codex runs the tests)"
 
-FIX_PROMPT = """Hedef: {goal}
-{reviewer} kodunu inceledi ve düzeltme istedi:
+FIX_PROMPT = """Goal: {goal}
+{reviewer} reviewed your code and asked for fixes:
 {issues}
-Bu sorunları düzelt, testleri tekrar çalıştır ({tests}) ve kısa rapor ver."""
+Fix them, run the tests again ({tests}) and give a short report in English."""
 
-REVIEW_PROMPT = """Ekip hedefi: {goal}
+REVIEW_PROMPT = """Team goal: {goal}
 Plan:
 {plan}
-Uygulayıcı raporları:
+Implementer reports:
 {reports}
-Aşağıdaki diff'i incele. Yalnızca gerçek hataları, eksikleri ve riskleri bildir; zevk meselesi yazma.
-Yalnızca şu biçimde tek bir JSON bloğu döndür:
+Review the diff below. Report only real bugs, gaps and risks; no matters of taste.
+Write "summary" and the issues in English for your teammates, and "summary_tr": one or two Turkish
+sentences telling the user the outcome.
+Return exactly one JSON block in this shape:
 ```json
-{{"approved": true, "summary": "...", "issues": [{{"severity": "high|medium|low", "file": "...", "detail": "...", "owner": "Codex"}}]}}
+{{"approved": true, "summary": "...", "summary_tr": "...",
+ "issues": [{{"severity": "high|medium|low", "file": "...", "detail": "...", "owner": "Codex"}}]}}
 ```
 Diff:
 {diff}"""
@@ -245,8 +249,9 @@ class Duo:
         run_id = record["run"]
         # 1. Plan
         self.bus.phase("Claude planlıyor")
-        prompt = PLAN_PROMPT.format(task=task, context=("Bağlam:\n" + context + "\n\n") if context else "")
-        plan = Plan.parse(self.team.ask("Claude", prompt, readonly=True, cwd=tree, label="Plan").text, task)
+        prompt = PLAN_PROMPT.format(task=task, context=("Context:\n" + context + "\n\n") if context else "")
+        plan = Plan.parse(self.team.ask("Claude", prompt, readonly=True, cwd=tree, label="Plan", audience="team").text,
+                          task)
         self.post(run_id, "Claude", "Codex", "plan", plan.summary())
         jobs.check()
 
@@ -280,7 +285,7 @@ class Duo:
             if failed:  # a test that ran and failed blocks; one that could not run only warns (see autoapply)
                 verdict["approved"] = False
                 verdict["issues"].append({"severity": "high", "file": "", "owner": "Codex",
-                                          "detail": "Planlanan testler başarısız:\n" + reports["Test"]})
+                                          "detail": "Planned tests failed:\n" + reports["Test"]})
                 self.post(run_id, "Sistem", "Ekip", "test engeli", "Testler başarısız; onay verilmedi.")
             jobs.check()
             if verdict["approved"]:
@@ -294,7 +299,8 @@ class Duo:
             jobs.check()
 
         # 4. Commit the reviewed state on the run branch and save the diff
-        result = DuoResult(run_id, record["status"], branch, str(tree), summary=verdict.get("summary", ""))
+        result = DuoResult(run_id, record["status"], branch, str(tree),
+                           summary=verdict.get("summary_tr") or verdict.get("summary", ""))
         if record["status"] in ("approved", "needs-attention"):
             git(tree, "add", "-A")
             if git(tree, "write-tree").strip() != reviewed:
@@ -318,11 +324,11 @@ class Duo:
         self.bus.phase("Codex testleri çalıştırıyor")
         self.post(run_id, "Sistem", "Codex", "test isteği", "Tüm düzenlemeler bitti. Son hal üzerinde testleri çalıştır:\n" +
                   "\n".join(plan.tests))
-        prompt = ("Dosya değiştirme. Yalnızca şu test komutlarını bu klasörde çalıştır ve her birinin sonucunu "
-                  "sırasıyla tek JSON bloğunda raporla. Komutu aynen yaz; çalıştırılmadıysa exit_code null olsun. "
-                  'Biçim: {"tests": [{"command": "komut", "exit_code": 0, "summary": "sonuç"}]}\n' +
+        prompt = ("Do not change files. Only run these test commands in this folder and report each result, in "
+                  "order, in one JSON block. Copy each command exactly; if it could not run, use exit_code null. "
+                  'Shape: {"tests": [{"command": "cmd", "exit_code": 0, "summary": "result"}]}\n' +
                   "\n".join(plan.tests))
-        report = self.team.ask("Codex", prompt, cwd=tree, label="Test").text
+        report = self.team.ask("Codex", prompt, cwd=tree, label="Test", audience="team").text
         data = extract_json(report)
         results = data.get("tests") if isinstance(data, dict) else None
         codes = [r.get("exit_code") for r in results if isinstance(r, dict)] if isinstance(results, list) else []
@@ -354,7 +360,7 @@ class Duo:
                 prompt = BUILD_PROMPT.format(goal=plan.goal, id=task.id, title=task.title, detail=task.detail or "-",
                                              files=", ".join(task.files) or "gerektiği kadar", others=others,
                                              tests=tests if owner == "Codex" else NO_TESTS)
-                report = self.team.ask(owner, prompt, cwd=tree, label=f"Uygulama {task.id}").text
+                report = self.team.ask(owner, prompt, cwd=tree, label=f"Uygulama {task.id}", audience="team").text
                 self.post(run_id, owner, OTHER[owner], f"rapor {task.id}", report[:4000])
                 done[task.id] = f"{owner} ({task.id}): {report[:3000]}"
             return done
@@ -388,7 +394,7 @@ class Duo:
                 part = f"(Diff parça {number}/{len(chunks)}; diğer parçalar ayrıca incelenecek.)\n" if len(chunks) > 1 else ""
                 prompt = REVIEW_PROMPT.format(goal=plan.goal, plan=plan.summary(),
                                               reports="\n\n".join(reports.values()), diff=part + chunk)
-                text = self.team.ask(reviewer, prompt, readonly=True, cwd=tree, label="İnceleme").text
+                text = self.team.ask(reviewer, prompt, readonly=True, cwd=tree, label="İnceleme", audience="team").text
                 verdict = normalize_verdict(extract_json(text), text, OTHER[reviewer])
                 body = verdict["summary"] + "".join(
                     f"\n• [{i['severity']}] {i.get('file', '')} {i['detail']}" for i in verdict["issues"])
@@ -397,6 +403,7 @@ class Duo:
                 verdicts.append(verdict)
         return {"approved": all(v["approved"] for v in verdicts),
                 "summary": " | ".join(v["summary"] for v in verdicts if v["summary"]),
+                "summary_tr": " ".join(v.get("summary_tr", "") for v in verdicts if v.get("summary_tr")),
                 "issues": [i for v in verdicts for i in v["issues"]]}
 
     def fix(self, run_id: str, plan: Plan, verdict: dict, tree: Path, round_no: int) -> dict[str, str]:
@@ -413,8 +420,8 @@ class Duo:
             self.bus.phase(f"{owner} düzeltiyor • tur {round_no}")
             text = "\n".join(f"- [{i['severity']}] {i.get('file', '')}: {i['detail']}" for i in issues)
             prompt = FIX_PROMPT.format(goal=plan.goal, reviewer=OTHER[owner], issues=text,
-                                       tests=(", ".join(plan.tests) or "uygun testler") if owner == "Codex" else NO_TESTS)
-            report = self.team.ask(owner, prompt, cwd=tree, label=f"Düzeltme • tur {round_no}").text
+                                       tests=(", ".join(plan.tests) or "the relevant tests") if owner == "Codex" else NO_TESTS)
+            report = self.team.ask(owner, prompt, cwd=tree, label=f"Düzeltme • tur {round_no}", audience="team").text
             self.post(run_id, owner, OTHER[owner], f"düzeltme raporu {round_no}", report[:4000])
             reports[owner] = f"{owner} düzeltme: {report[:3000]}"
         return reports
@@ -443,7 +450,8 @@ def normalize_verdict(data, text: str, default_owner: str) -> dict:
                        "owner": owner if owner in OTHER else default_owner})
     blocking = [i for i in issues if i["severity"] not in NON_BLOCKING]
     return {"approved": data.get("approved") is True and not blocking,
-            "summary": str(data.get("summary") or "")[:2000], "issues": issues}
+            "summary": str(data.get("summary") or "")[:2000], "summary_tr": str(data.get("summary_tr") or "")[:600],
+            "issues": issues}
 
 
 def split_diff(diff: str, limit: int) -> list[str]:
@@ -523,8 +531,8 @@ def apply_last(store: Store, project: Path) -> str:
     return f"Değişiklikler projeye aktarıldı ve hazırlandı (commit'lenmedi). Dal korunuyor: {branch}\n{staged}"
 
 
-PARALLEL_ROLES = {"Claude": "Gereksinimleri, kullanıcı deneyimini, mimariyi ve sınır durumlarını incele.",
-                  "Codex": "Kodun uygulamasını, olası hataları ve test kapsamını incele."}
+PARALLEL_ROLES = {"Claude": "Review requirements, user experience, architecture and edge cases.",
+                  "Codex": "Review the implementation, likely bugs and test coverage."}
 
 
 def parallel(team: Team, bus: Bus, store: Store, task: str) -> dict[str, str]:
@@ -537,11 +545,12 @@ def parallel(team: Team, bus: Bus, store: Store, task: str) -> dict[str, str]:
             for actor, role in PARALLEL_ROLES.items():
                 other = OTHER[actor]
                 instruction = role if not turn else (
-                    f"Kendi ilk değerlendirmen:\n{reports[actor]}\n\n{other} raporu:\n{reports[other]}\n\n"
-                    "Diğer raporu kanıtlarla değerlendir. Uzlaştığınız ve ayrıldığınız noktaları belirt.")
-                prompt = f"Yalnızca incele, dosya değiştirme. Kısa yanıt ver.\n{task}\n\n{instruction}"
+                    f"Your first review:\n{reports[actor]}\n\n{other}'s report:\n{reports[other]}\n\n"
+                    "Assess the other report with evidence. State where you agree and disagree. End with a section "
+                    "'Türkçe özet:' of two or three Turkish sentences for the user.")
+                prompt = f"Review only, do not change files. Be brief.\nUser request (may be in Turkish):\n{task}\n\n{instruction}"
                 label = "Karşı değerlendirme" if turn else "İlk inceleme"
-                pending[pool.submit(team.ask, actor, prompt, readonly=True, label=label)] = actor
+                pending[pool.submit(team.ask, actor, prompt, readonly=True, label=label, audience="team")] = actor
             bus.phase("Claude ve Codex aynı anda inceliyor" if not turn else "Raporlar karşılıklı iletildi")
             for job in futures.as_completed(pending):
                 actor = pending[job]

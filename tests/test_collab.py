@@ -19,6 +19,26 @@ def test_plan_falls_back_to_single_codex_task():
     assert len(plan.tasks) == 1 and plan.tasks[0].owner == "Codex"
 
 
+def test_agents_talk_english_and_the_user_gets_turkish(bus, repo):
+    plan = {"goal": "g", "tasks": [{"id": "T1", "owner": "Codex", "title": "t", "files": ["a.py"]}]}
+    verdict = {"approved": True, "summary": "Looks good.", "summary_tr": "Ekip onayladı, a.py eklendi.", "issues": []}
+    team, store = make_team(bus, repo, [reply(plan), reply(verdict)], [write("a.py", "x = 1\n")])
+    result = collab.Duo(team, bus, store, repo).run("a.py ekle")
+    requests = team.providers["Claude"].requests + team.providers["Codex"].requests
+    assert all("write in English" in r.system for r in requests)  # every DUO hand-off is team talk
+    assert result.summary == "Ekip onayladı, a.py eklendi."  # what the user reads is Turkish
+
+
+def test_single_agent_answers_the_user_in_turkish(bus, repo):
+    team, store = make_team(bus, repo, [lambda r: "Merhaba"], [])
+    team.ask("Claude", "selam")
+    assert "write it in Turkish" in team.providers["Claude"].requests[0].system
+    store.put("persona", "kapa")  # the language rule stays even without the persona
+    team.providers["Claude"].script.append(lambda r: "ok")
+    team.ask("Claude", "selam", audience="team")
+    assert "write in English" in team.providers["Claude"].requests[1].system
+
+
 def test_plan_drops_review_only_tasks():
     plan = collab.Plan.parse(json.dumps({"goal": "g", "tasks": [
         {"owner": "Codex", "title": "kod yaz", "files": ["a.py"]},

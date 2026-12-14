@@ -83,7 +83,7 @@ def test_router_routes_to_local(bus, events, repo):
 
     class Classifier:
         def complete(self, model, prompt, jobs, system=""):
-            assert "sınıflandır" in prompt
+            assert "Classify" in prompt
             return '{"route": "yerel", "reason": "sohbet"}'
     c.router.local = Classifier()
     c.submit("/duo nasılsın")

@@ -15,16 +15,16 @@ from .procs import Jobs
 from .providers.local import Local
 from .store import Store
 
-CLASSIFY = """Kullanıcı isteğini sınıflandır. Yalnızca JSON döndür:
-{{"route": "duo" | "claude" | "codex" | "yerel", "reason": "kısa gerekçe"}}
-- duo: kod yazma/değiştirme gerektiren, planlama + uygulama + inceleme isteyen iş
-- claude: mimari, tasarım, açıklama, inceleme sorusu (kod yazmadan)
-- codex: tek ve küçük teknik iş, komut, hızlı düzeltme
-- yerel: bulut modellerinin reddedebileceği, filtresiz yanıt gerektiren içerik veya basit sohbet
-İstek: {text}"""
+CLASSIFY = """Classify the user's request (it may be in Turkish). Return only JSON:
+{{"route": "duo" | "claude" | "codex" | "yerel", "reason": "short reason in English"}}
+- duo: needs code written or changed; planning + implementation + review
+- claude: architecture, design, explanation or review question (no code changes)
+- codex: one small technical job, a command, a quick fix
+- yerel: content cloud models may refuse (needs an unfiltered answer), or simple chat
+Request: {text}"""
 
-SUMMARIZE = """Aşağıdaki ekip konuşmasını, sonraki görev için gereken kararları, dosya adlarını ve açık
-sorunları koruyarak en fazla 12 maddede özetle:
+SUMMARIZE = """Summarize this team conversation in English in at most 12 bullet points. Keep the decisions,
+file names and open problems needed for the next task:
 {text}"""
 
 
@@ -46,7 +46,8 @@ class Router:
 
     def _ask(self, prompt: str) -> str | None:
         try:
-            return self.local.complete(self.store.get("local"), prompt, self.jobs)
+            return self.local.complete(self.store.get("local"), prompt, self.jobs,
+                                       system="You are a terse classifier and summarizer. Answer in English.")
         except Exception:
             self.failed = True
             return None

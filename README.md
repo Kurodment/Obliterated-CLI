@@ -26,6 +26,10 @@ Claude planlar ve işi böler. Codex uygular. Sonra birbirlerinin kodunu inceler
 - **Yerel yönlendirici** (isteğe bağlı, `/yönlendir aç`): Ücretsiz yerel modelin isteği sınıflandırır (duo / claude / codex / yerel) ve uzun bağlamı özetler. Filtresiz yanıt gerektiren işleri yerel modele gönderir; bunu `/yönlendir yerel kapa` ile kapatabilirsin. Yerel model kapalıysa sessizce normal akışa döner.
 - `/panel` oturum ve proje bazında token sayılarını ve Claude maliyetini gösterir.
 
+## Dil
+
+Ajanlar kendi aralarında İngilizce konuşur: plan, görev, rapor, inceleme ve yerel yönlendiriciye giden istekler. Modeller İngilizcede daha net ve daha ucuz çalışır. Sana giden her yanıt Türkçedir: tek ajan cevapları, yerel sohbet, DUO sonucu ve paralel incelemenin özeti. Panoda ajanların İngilizce yazışmasını canlı görürsün.
+
 ## Obliterated üslubu
 
 `/persona aç|kapa`. Ajanlar doğrudan, kısa ve süssüz konuşur; birbirine dürüst geri bildirim verir. Bu yalnızca bir üslup katmanıdır: bulut modelleri sağlayıcılarının kurallarıyla çalışmaya devam eder. Filtresiz içerik isteyen işler için yerel model vardır.

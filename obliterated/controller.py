@@ -231,9 +231,9 @@ class Controller:
 
     def task_text(self, line: str) -> str:
         context = self.router.compress(self.context) if self.context else ""
-        text = (f"Önceki konuşmadan bağlam:\n{context}\n\n" if context else "") + "Kullanıcı isteği: " + line
+        text = (f"Context from the earlier conversation:\n{context}\n\n" if context else "") + "User request: " + line
         note = self.store.get("note")
-        return ("Proje notu: " + note + "\n" + text) if note else text
+        return ("Project note from the user: " + note + "\n" + text) if note else text
 
     def execute(self, mode: str, line: str) -> None:
         try:
@@ -258,7 +258,7 @@ class Controller:
                 raise ValueError("Salt okunur moddasın. /izin yaz ile aç.")
             return self.bus.say("Sistem", tools.shell(team.jobs, self.project, line), "/terminal")
         if mode == "/web":
-            team.ask("Codex", "Web araması yap, kısa özetle ve kaynak bağlantılarını ver: " + line,
+            team.ask("Codex", "Search the web, summarize briefly and give the source links. Topic: " + line,
                      readonly=True, web=True, label="Web")
             return
         if mode == "/uygula":
