@@ -68,6 +68,8 @@ class Codex:
                  "read-only" if request.readonly else "workspace-write"]
         if request.model:
             args += ["-m", request.model]
+        if request.effort:
+            args += ["-c", f'model_reasoning_effort="{request.effort}"']
         args.append("-")
         return args
 

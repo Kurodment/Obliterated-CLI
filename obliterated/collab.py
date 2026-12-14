@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 import secrets
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -227,6 +228,11 @@ class Duo:
             if self.store.get("access") == "oku":
                 self.bus.say("Uyarı", "Salt okunur moda geçildiği için otomatik aktarım yapılmadı.", "Otonom")
                 return
+            validation = (last_run(self.store) or {}).get("validation") or {}
+            if validation and validation.get("state") != "passed":
+                self.bus.say("Uyarı", "Testler doğrulanamadığı için otomatik aktarım yapılmadı. /fark ile bak, "
+                             "/uygula ile aktar.", "Otonom")
+                return
             self.bus.say("Sistem", apply_last(self.store, self.project), "Otonom")
             result.status = "applied"
         except Exception as exc:
@@ -246,6 +252,7 @@ class Duo:
 
         # 2. Build (owners in parallel when their files do not overlap)
         reports = self.build(run_id, plan, tree)
+        needs_verify = any(t.owner == "Claude" for t in plan.tasks)  # Claude has no shell to run tests
         jobs.check()
 
         # 3. Review / fix loop. Approval is bound to the exact tree that was reviewed.
@@ -257,7 +264,24 @@ class Duo:
                 self.post(run_id, "Sistem", "Ekip", "sonuç", "Hiç dosya değişmedi.")
                 record["status"] = "empty"
                 break
+            failed = False
+            if plan.tests and needs_verify:
+                # Claude has no shell: Codex runs the planned tests on the final state before the review.
+                state, report = self.verify(run_id, plan, tree)
+                diff, tested = self.snapshot(tree, base)
+                if tested != reviewed:
+                    state, report = "unverified", report + "\nTest sırasında dosyalar değişti; son hal doğrulanmadı."
+                reviewed = tested
+                reports = {**reports, "Test": report}
+                record["validation"] = {"state": state, "tree": reviewed}
+                failed = state == "failed"
+                needs_verify = failed  # after a failure the fixed state must be tested again
             verdict = self.review(run_id, plan, reports, diff, tree)
+            if failed:  # a test that ran and failed blocks; one that could not run only warns (see autoapply)
+                verdict["approved"] = False
+                verdict["issues"].append({"severity": "high", "file": "", "owner": "Codex",
+                                          "detail": "Planlanan testler başarısız:\n" + reports["Test"]})
+                self.post(run_id, "Sistem", "Ekip", "test engeli", "Testler başarısız; onay verilmedi.")
             jobs.check()
             if verdict["approved"]:
                 record["status"] = "approved"
@@ -266,6 +290,7 @@ class Duo:
                 record["status"] = "needs-attention"
                 break
             reports = self.fix(run_id, plan, verdict, tree, round_no)
+            needs_verify = needs_verify or "Claude" in reports
             jobs.check()
 
         # 4. Commit the reviewed state on the run branch and save the diff
@@ -287,6 +312,29 @@ class Duo:
             result.diff_path = record["diff"] = str(path)
         self.save(record)
         return result
+
+    def verify(self, run_id: str, plan: Plan, tree: Path) -> tuple[str, str]:
+        """Returns ("passed" | "failed" | "unverified", report)."""
+        self.bus.phase("Codex testleri çalıştırıyor")
+        self.post(run_id, "Sistem", "Codex", "test isteği", "Tüm düzenlemeler bitti. Son hal üzerinde testleri çalıştır:\n" +
+                  "\n".join(plan.tests))
+        prompt = ("Dosya değiştirme. Yalnızca şu test komutlarını bu klasörde çalıştır ve her birinin sonucunu "
+                  "sırasıyla tek JSON bloğunda raporla. Komutu aynen yaz; çalıştırılmadıysa exit_code null olsun. "
+                  'Biçim: {"tests": [{"command": "komut", "exit_code": 0, "summary": "sonuç"}]}\n' +
+                  "\n".join(plan.tests))
+        report = self.team.ask("Codex", prompt, cwd=tree, label="Test").text
+        data = extract_json(report)
+        results = data.get("tests") if isinstance(data, dict) else None
+        codes = [r.get("exit_code") for r in results if isinstance(r, dict)] if isinstance(results, list) else []
+        if any(type(code) is int and code != 0 for code in codes):
+            state = "failed"
+        elif len(codes) == len(plan.tests) and all(type(code) is int for code in codes):
+            state = "passed"
+        else:  # e.g. the Windows sandbox could not start the interpreter
+            state = "unverified"
+        report = f"Codex test sonucu ({state}): " + report[:3000]
+        self.post(run_id, "Codex", "Ekip", "test sonucu", report)
+        return state, report
 
     def build(self, run_id: str, plan: Plan, tree: Path) -> dict[str, str]:
         queues: dict[str, list[Task]] = {}
@@ -444,9 +492,13 @@ def apply_last(store: Store, project: Path) -> str:
     if git(project, "rev-parse", branch, check=False).strip() != commit or (
             record.get("tree") and git(project, "rev-parse", f"{commit}^{{tree}}").strip() != record["tree"]):
         raise RuntimeError(f"{branch} dalı incelenen halinden farklı. Güvenlik için aktarılmadı.")
-    incoming = git(project, "diff", "--name-only", "--no-renames", "HEAD", commit).splitlines()
-    tracked = set(git(project, "ls-files").splitlines())
-    occupied = [p for p in incoming if p not in tracked and (project / p).exists()]
+    incoming = [p for p in git(project, "diff", "--name-only", "--no-renames", "-z", "HEAD", commit).split("\0") if p]
+    tracked = {p for p in git(project, "ls-files", "-z").split("\0") if p}
+    if sys.platform == "win32" or sys.platform == "darwin":  # case-insensitive: README.md == readme.md
+        tracked = {p.lower() for p in tracked}
+        occupied = [p for p in incoming if p.lower() not in tracked and (project / p).exists()]
+    else:
+        occupied = [p for p in incoming if p not in tracked and (project / p).exists()]
     if occupied:  # untracked or ignored local files (configs, secrets) would be overwritten
         raise RuntimeError("Aktarım projedeki izlenmeyen/yoksayılan dosyaların üzerine yazacaktı:\n" + "\n".join(occupied[:20]))
     # Merge the exact reviewed commit. A squash creates no commit, but conflict handling needs an identity,

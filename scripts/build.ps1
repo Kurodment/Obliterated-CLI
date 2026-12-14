@@ -1,4 +1,4 @@
-# Builds dist\Obliterated.exe with PyInstaller. Run from the repository root:
+﻿# Builds dist\Obliterated.exe with PyInstaller. Run from the repository root:
 #   powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
@@ -18,9 +18,6 @@ if (Test-Path dist\Obliterated.exe) { Remove-Item dist\Obliterated.exe -Force }
 
 $pyiArgs = @("--noconfirm", "--onefile", "--name", "Obliterated", "--collect-all", "textual",
              "--paths", ".", "scripts\launch.py")
-# Bundle Clodex when it is installed, so /clodex works inside the exe.
-$clodex = Join-Path $env:LOCALAPPDATA "Programs\Clodex\Lib\site-packages"
-if (Test-Path (Join-Path $clodex "clodex")) { $pyiArgs += @("--paths", $clodex, "--collect-all", "clodex") }
 Invoke-Step "PyInstaller" { .\.venv\Scripts\pyinstaller.exe @pyiArgs }
 Invoke-Step "exe --check" { .\dist\Obliterated.exe --check }
 Write-Host "Hazır: dist\Obliterated.exe"

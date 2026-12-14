@@ -1,6 +1,7 @@
 """Local models through Ollama (11434) or LM Studio (1234). Streams tokens; loopback only."""
 from __future__ import annotations
 
+import http.client
 import json
 import queue
 import socket
@@ -8,6 +9,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request as HttpRequest, build_opener
 
@@ -112,18 +114,67 @@ def studio_models() -> list[str]:
 _END = object()
 
 
-def _abort(response) -> None:
-    """Cut the connection without taking the buffered reader's lock (close() would wait for a blocked read)."""
+def _post(url: str, payload: dict, studio: bool, holder: dict, cancel: threading.Event):
+    """POST with http.client so the socket is reachable for an abort even while waiting for headers."""
+    if cancel.is_set():
+        raise _Cancelled()
+    parts = urlsplit(url)
+    conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=600)
+    holder["conn"] = conn
+    holder.pop("socket", None)
+    response = None
     try:
-        sock = response.fp.raw._sock
-        sock.shutdown(socket.SHUT_RDWR)
-    except Exception:
-        pass
+        conn.connect()
+        # getresponse() detaches conn.sock for HTTP/1.0 and Connection: close responses.
+        # Keep the socket itself reachable through both the header and body reads.
+        holder["socket"] = conn.sock
+        if cancel.is_set():
+            raise _Cancelled()
+        conn.request("POST", parts.path, body=json.dumps(payload).encode("utf-8"),
+                     headers={"Content-Type": "application/json"})
+        response = conn.getresponse()
+        if response.status >= 300:
+            raw = response.read()
+            try:
+                detail = json.loads(raw).get("error")
+            except ValueError:
+                detail = None
+            if isinstance(detail, dict):
+                detail = detail.get("message")
+            raise ProviderError(str(detail or f"{'LM Studio' if studio else 'Ollama'} HTTP {response.status}"))
+        return response
+    except BaseException as exc:
+        if response is not None:
+            response.close()
+        conn.close()
+        if isinstance(exc, OSError):
+            raise _error(URLError(exc), studio) from exc
+        raise
+
+
+class _Cancelled(Exception):
+    pass
+
+
+def _abort(holder: dict) -> None:
+    """Abort a read blocked in another thread. On Windows neither shutdown() nor close() wakes it (close is
+    deferred while the response's makefile holds the socket), so the handle is detached and closed directly."""
+    with holder.setdefault("lock", threading.Lock()):
+        sock = holder.get("socket")  # kept by _post: http.client drops conn.sock for will-close responses
+        if sock is None or holder.get("aborted"):
+            return
+        holder["aborted"] = True
+        try:
+            fd = sock.detach()
+            if fd is not None and fd >= 0:
+                socket.socket(fileno=fd).close()
+        except OSError:
+            pass
 
 
 def _lines(url: str, payload: dict, studio: bool, jobs: Jobs, actor: str):
     """Yield response lines. The blocking HTTP work runs in a helper thread so a stop request takes
-    effect within ~0.2 s, before or after the response headers, and the abandoned request is torn down."""
+    effect within ~0.2 s; _abort() closes the socket handle, which interrupts header and body reads."""
     box: queue.Queue = queue.Queue(maxsize=512)
     cancel = threading.Event()
     holder: dict = {}
@@ -141,35 +192,36 @@ def _lines(url: str, payload: dict, studio: bool, jobs: Jobs, actor: str):
         response = None
         try:
             try:
-                response = _open(url, payload, timeout=600)
-            except (HTTPError, URLError, TimeoutError, ConnectionError) as exc:
-                error = _error(exc, studio)
-                if studio or "think" not in str(error).lower():
-                    raise error from exc
+                response = _post(url, payload, studio, holder, cancel)
+            except ProviderError as error:
+                if studio or "think" not in str(error).lower() or cancel.is_set():
+                    raise
                 payload.pop("think", None)  # models without a thinking switch
-                try:
-                    response = _open(url, payload, timeout=600)
-                except (HTTPError, URLError, TimeoutError, ConnectionError) as again:
-                    raise _error(again, studio) from again
-            holder["response"] = response
-            if cancel.is_set():  # stopped while connecting: drop the request now
-                return
-            for raw in response:
-                if cancel.is_set() or not put(raw.decode("utf-8", "replace").strip()):
+                response = _post(url, payload, studio, holder, cancel)
+            while not cancel.is_set():
+                raw = response.readline()
+                if not raw:
+                    put(_END)
                     return
-            put(_END)
+                if not put(raw.decode("utf-8", "replace").strip()):
+                    return
+        except _Cancelled:
+            pass
         except BaseException as exc:  # handed to the consumer
             if not cancel.is_set():
                 put(exc)
         finally:
             if response is not None:
-                _abort(response)
+                response.close()
+            conn = holder.get("conn")
+            if conn is not None:
                 try:
-                    response.close()
+                    conn.close()
                 except Exception:
                     pass
 
-    threading.Thread(target=reader, daemon=True).start()
+    thread = threading.Thread(target=reader, daemon=True, name="obliterated-local-reader")
+    thread.start()
     try:
         while True:
             jobs.check(actor)
@@ -186,8 +238,8 @@ def _lines(url: str, payload: dict, studio: bool, jobs: Jobs, actor: str):
             yield item
     finally:
         cancel.set()
-        if holder.get("response") is not None:
-            _abort(holder["response"])  # wakes a reader blocked in readline(); it closes the response itself
+        _abort(holder)  # wakes getresponse/readline; the reader owns and closes the response
+        thread.join(timeout=1)
 
 
 def trim_history(history: list[dict], ctx: int, keep: int = 24) -> list[dict]:

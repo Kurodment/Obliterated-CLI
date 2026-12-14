@@ -18,6 +18,10 @@ from obliterated.controller import Controller
 from obliterated.procs import Jobs, Stopped
 from obliterated.providers import ProviderError, Request, claude, codex, local
 
+def validation(*commands, exit_code=0):
+    return reply({"tests": [{"command": c, "exit_code": exit_code, "summary": "sonuç"} for c in commands]})
+
+
 APPROVE = reply({"approved": True, "summary": "ok", "issues": []})
 PLAN = reply({"goal": "g", "tasks": [{"id": "T1", "owner": "Codex", "title": "t", "files": ["f.py"]}]})
 
@@ -290,35 +294,207 @@ class _Stalled(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        time.sleep(5)  # never answers in time
+        self.rfile.read(int(self.headers["Content-Length"]))
+        if self.server.body:
+            self.send_response(200)
+            if self.protocol_version == "HTTP/1.1":
+                self.send_header("Content-Length", "100000")
+            self.end_headers()
+            self.wfile.write(b'data: {"choices": [{"delta": {"content": "ilk"}}]}\npartial')
+            self.wfile.flush()
+        self.server.ready.set()
+        self.connection.settimeout(3)
+        try:
+            if self.connection.recv(1) == b"":
+                self.server.disconnected.set()
+        except ConnectionResetError:
+            self.server.disconnected.set()
 
 
-class _StalledBody(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-    def do_POST(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b'data: {"choices": [{"delta": {"content": "ilk"}}]}\n')
-        self.wfile.flush()
-        time.sleep(5)  # stalls mid-body
-
-
-@pytest.mark.parametrize("handler", [_Stalled, _StalledBody], ids=["before-headers", "mid-body"])
-def test_local_model_stops_while_server_stalls(bus, monkeypatch, handler):
+@pytest.mark.parametrize("body", [False, True], ids=["before-headers", "mid-body"])
+@pytest.mark.parametrize("protocol", ["HTTP/1.0", "HTTP/1.1"])
+def test_local_model_stops_while_server_stalls(bus, monkeypatch, body, protocol):
+    handler = type("Stalled", (_Stalled,), {"protocol_version": protocol})
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    server.body = body
+    server.ready = threading.Event()
+    server.disconnected = threading.Event()
+    serving = threading.Thread(target=server.serve_forever, daemon=True)
+    serving.start()
     monkeypatch.setattr(local, "STUDIO", f"http://127.0.0.1:{server.server_port}/v1/")
     jobs = Jobs()
-    threading.Timer(0.3, jobs.cancel).start()
-    started = time.monotonic()
-    try:
-        with pytest.raises(Stopped):
+    outcome = []
+
+    def consume():
+        try:
             local.Local().run(Request("x", cwd=".", model="LM/m"), bus.stream("Yerel"), jobs)
+        except BaseException as exc:
+            outcome.append(exc)
+
+    caller = threading.Thread(target=consume, daemon=True)
+    caller.start()
+    try:
+        assert server.ready.wait(3)
+        readers = [t for t in threading.enumerate() if t.name == "obliterated-local-reader"]
+        assert len(readers) == 1
+        started = time.monotonic()
+        jobs.cancel()
+        caller.join(timeout=1)
+        assert not caller.is_alive() and len(outcome) == 1 and isinstance(outcome[0], Stopped)
+        assert server.disconnected.wait(1), "the server must observe prompt socket closure"
+        readers[0].join(timeout=1)
+        assert not readers[0].is_alive(), "the HTTP reader must terminate after cancellation"
+        assert time.monotonic() - started < 2
     finally:
+        jobs.cancel()
+        caller.join(timeout=2)
         server.shutdown()
-    assert time.monotonic() - started < 2
+        server.server_close()
+        serving.join(timeout=1)
+
+
+def test_codex_runs_tests_after_claude_changes(bus, repo):
+    plan = reply({"goal": "doc", "tests": ["python -m pytest -q"],
+                  "tasks": [{"id": "T1", "owner": "Claude", "title": "doküman", "files": ["DOC.md"]}]})
+    team, store = make_team(bus, repo, [plan, write("DOC.md", "# d\n")],
+                            [validation("python -m pytest -q"), APPROVE])
+    assert collab.Duo(team, bus, store, repo).run("doc").status == "approved"
+    test_call, review_call = team.providers["Codex"].requests
+    assert not test_call.readonly and "python -m pytest -q" in test_call.prompt
+    assert '"exit_code": 0' in review_call.prompt  # the reviewer sees the test result
+    assert "testleri Codex" in team.providers["Claude"].requests[1].prompt
+
+
+def test_validation_waits_for_late_concurrent_claude_edit(bus, repo):
+    tested = threading.Event()
+    order = []
+    plan = reply({"goal": "g", "tests": ["python -m pytest -q"], "tasks": [
+        {"id": "T1", "owner": "Codex", "title": "code", "files": ["f.py"]},
+        {"id": "T2", "owner": "Claude", "title": "docs", "files": ["DOC.md"]}]})
+
+    def build(request):
+        write("f.py", "x = 1\n")(request)
+        order.append("build tests")
+        tested.set()
+        return "build tests passed"
+
+    def late_edit(request):
+        assert tested.wait(3)
+        order.append("Claude edit")
+        return write("DOC.md", "final docs\n")(request)
+
+    def verify(request):
+        assert (request.cwd / "DOC.md").read_text() == "final docs\n"
+        order.append("validation")
+        return validation("python -m pytest -q")(request)
+
+    team, store = make_team(bus, repo, [plan, late_edit, APPROVE], [build, verify, APPROVE])
+    assert collab.Duo(team, bus, store, repo).run("g").status == "approved"
+    assert order == ["build tests", "Claude edit", "validation"]
+    record = collab.last_run(store)
+    assert record["validation"]["state"] == "passed" and record["validation"]["tree"] == record["tree"]
+
+
+def test_validation_repeats_after_claude_only_fix(bus, repo):
+    plan = reply({"goal": "g", "tests": ["python -m pytest -q"], "tasks": [
+        {"id": "T1", "owner": "Codex", "title": "code", "files": ["f.py"]}]})
+    reject = reply({"approved": False, "summary": "docs missing", "issues": [
+        {"owner": "Claude", "severity": "medium", "file": "DOC.md", "detail": "add docs"}]})
+
+    def verify_final(request):
+        assert (request.cwd / "DOC.md").read_text() == "fixed docs\n"
+        return validation("python -m pytest -q")(request)
+
+    team, store = make_team(bus, repo, [plan, reject, write("DOC.md", "fixed docs\n"), APPROVE],
+                            [write("f.py", "x = 1\n"), verify_final])
+    assert collab.Duo(team, bus, store, repo).run("g").status == "approved"
+    assert len(team.providers["Codex"].requests) == 2  # build, then tests only after Claude's fix
+    assert "testleri Codex" in team.providers["Claude"].requests[2].prompt
+
+
+@pytest.mark.parametrize("report", [
+    {"tests": [{"command": "test one", "exit_code": 1}, {"command": "test two", "exit_code": 0}]},
+    {"tests": [{"command": "test one", "exit_code": 0}, {"command": "test two", "exit_code": 2}]},
+])
+def test_failed_tests_block_approval(bus, repo, report):
+    plan = reply({"goal": "g", "tests": ["test one", "test two"], "tasks": [
+        {"id": "T1", "owner": "Claude", "title": "code", "files": ["f.py"]}]})
+    team, store = make_team(bus, repo, [plan, write("f.py", "x = 1\n")], [reply(report), APPROVE])
+    result = collab.Duo(team, bus, store, repo, max_rounds=0, auto_apply=True).run("g")
+    assert result.status == "needs-attention" and not (repo / "f.py").exists()
+    assert collab.last_run(store)["validation"]["state"] == "failed"
+
+
+@pytest.mark.parametrize("report", [
+    "tests passed",  # prose alone cannot establish that every planned command ran
+    {},
+    {"tests": []},
+    {"tests": [{"command": "test one", "exit_code": 0}]},
+    {"tests": [{"command": "test one", "exit_code": None}, {"command": "test two", "exit_code": 0}]},
+])
+def test_unverified_tests_warn_and_block_only_autoapply(bus, repo, report):
+    """The Windows Codex sandbox often cannot start interpreters: that must not burn fix rounds,
+    but an autonomous run must not transfer unverified work either."""
+    plan = reply({"goal": "g", "tests": ["test one", "test two"], "tasks": [
+        {"id": "T1", "owner": "Claude", "title": "code", "files": ["f.py"]}]})
+    response = (lambda r: report) if isinstance(report, str) else reply(report)
+    team, store = make_team(bus, repo, [plan, write("f.py", "x = 1\n")], [response, APPROVE])
+    result = collab.Duo(team, bus, store, repo, max_rounds=0, auto_apply=True).run("g")
+    assert result.status == "approved" and not (repo / "f.py").exists()
+    assert collab.last_run(store)["validation"]["state"] == "unverified"
+    assert "aktarıldı" in collab.apply_last(store, repo)  # the user can still transfer it by hand
+
+
+def test_failed_validation_gets_a_fix_and_fresh_validation(bus, repo):
+    plan = reply({"goal": "g", "tests": ["python f.py"], "tasks": [
+        {"id": "T1", "owner": "Claude", "title": "code", "files": ["f.py"]}]})
+    team, store = make_team(bus, repo, [plan, write("f.py", "broken\n")], [
+        validation("python f.py", exit_code=1), APPROVE,
+        write("f.py", "print('fixed')\n"), validation("python f.py"), APPROVE])
+    assert collab.Duo(team, bus, store, repo).run("g").status == "approved"
+    assert "başarısız" in team.providers["Codex"].requests[2].prompt  # the fix request carries the failure
+    record = collab.last_run(store)
+    assert record["validation"]["state"] == "passed" and record["validation"]["tree"] == record["tree"]
+
+
+def test_changes_during_validation_invalidate_the_result(bus, repo):
+    plan = reply({"goal": "g", "tests": ["python f.py"], "tasks": [
+        {"id": "T1", "owner": "Claude", "title": "code", "files": ["f.py"]}]})
+
+    def edit_after_tests(request):
+        write("f.py", "changed after tests\n")(request)
+        return validation("python f.py")(request)
+
+    team, store = make_team(bus, repo, [plan, write("f.py", "x = 1\n")], [edit_after_tests, APPROVE])
+    collab.Duo(team, bus, store, repo, max_rounds=0, auto_apply=True).run("g")
+    assert collab.last_run(store)["validation"]["state"] == "unverified" and not (repo / "f.py").exists()
+
+
+def test_unavailable_validator_cannot_approve(bus, repo):
+    plan = reply({"goal": "g", "tests": ["python f.py"], "tasks": [
+        {"id": "T1", "owner": "Claude", "title": "code", "files": ["f.py"]}]})
+    team, store = make_team(bus, repo, [plan, write("f.py", "x = 1\n")], [])
+    with pytest.raises(ProviderError):
+        collab.Duo(team, bus, store, repo, auto_apply=True).run("g")
+    assert collab.last_run(store)["status"] == "failed" and not (repo / "f.py").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="case-insensitive filesystem")
+def test_apply_allows_case_only_rename(bus, repo):
+    def rename(request):
+        git(request.cwd, "mv", "app.py", "App.py")
+        return "yeniden adlandırdım"
+    team, store = make_team(bus, repo, [PLAN, APPROVE], [rename])
+    collab.Duo(team, bus, store, repo).run("g")
+    assert "aktarıldı" in collab.apply_last(store, repo)
+
+
+def test_claude_never_loads_mcp_or_hooks():
+    for lean in (True, False):
+        for readonly in (True, False):
+            args = claude.Claude(exe="claude.exe").args(Request("p", cwd=".", lean=lean, readonly=readonly))
+            assert "--strict-mcp-config" in args and "disableAllHooks" in args[args.index("--settings") + 1]
+            assert args[args.index("--disallowedTools") + 1] == "mcp__*"
 
 
 def test_read_file_stays_inside_project(repo):
@@ -356,7 +532,7 @@ def test_stop_single_agent(bus, events, repo):
     wait_idle(controller)
 
 
-@pytest.mark.parametrize("command", ["/terminal dir", "/duo yaz", "/otonom yaz", "/uygula", "/clodex yaz"])
+@pytest.mark.parametrize("command", ["/terminal dir", "/duo yaz", "/otonom yaz", "/uygula"])
 def test_read_only_blocks_writes(bus, events, repo, command):
     controller = Controller(bus, repo, fake_team_factory({"Claude": [], "Codex": [], "Yerel": []}))
     controller.submit("/izin oku")

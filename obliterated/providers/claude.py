@@ -10,10 +10,11 @@ from ..procs import Jobs
 from .base import ProviderError, Reply, Request
 
 READONLY_TOOLS = "Read,Grep,Glob,WebSearch,WebFetch"
-# Claude Code has no sandbox on Windows. `--tools` limits which tools exist at all (unlike --allowedTools,
-# which only pre-approves and can be widened by settings files), so write mode gets file tools and no shell.
+# Claude Code has no sandbox on Windows. `--tools` limits built-in tools (unlike --allowedTools,
+# which only pre-approves), so write mode gets file tools and no shell. MCP tools are denied separately.
 # Tests and commands run in Codex's sandbox instead.
 WRITE_TOOLS = "Read,Edit,Write,MultiEdit,Grep,Glob"
+NO_HOOKS = '{"disableAllHooks": true}'
 
 
 def short_tool(name: str, data: dict) -> str:
@@ -68,9 +69,12 @@ class Claude:
         args = [self.exe, "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
                 "--permission-mode", "plan" if request.readonly else "acceptEdits"]
         args += ["--tools", READONLY_TOOLS if request.readonly else WRITE_TOOLS]
+        # Agents run unsandboxed on Windows: never load MCP servers (they may execute commands) and never run
+        # hooks from settings files (a cloned repo's .claude/settings.json could start commands).
+        args += ["--strict-mcp-config", "--disallowedTools", "mcp__*", "--settings", NO_HOOKS]
         if request.lean:
             # Measured: a trivial call drops from ~60k context tokens ($0.49) to ~8k ($0.03).
-            args += ["--strict-mcp-config", "--setting-sources", "project", "--disable-slash-commands"]
+            args += ["--setting-sources", "project", "--disable-slash-commands"]
         if request.model:
             args += ["--model", request.model]
         if request.system:

@@ -45,9 +45,9 @@
 | `--check` Türkçe karakterde çöküyordu (cp1252) | stdout UTF-8 |
 | Hiç test yoktu | Sağlayıcı ayrıştırıcıları, DUO akışı, denetleyici ve arayüz testleri (pytest + Textual pilot) |
 
-## İlk Codex/Clodex incelemesinden sonra (commit bd28222)
+## Codex incelemelerinden sonra
 
-Clodex'te 6 bağımsız denetçi (Claude planı, Codex mimari/performans/taşınabilirlik/güvenlik/test boşluğu) commit'i reddetti. Düzeltilenler:
+2.0 temeli, Codex'e (Clodex köprüsü üzerinden) üç tur inceletildi. Clodex o zamandan beri projeden çıkarıldı: çok yavaştı (tur başına ~20 dk), Codex kotasını hızla tüketti ve denetim reddedince Codex'i doğrudan proje klasöründe düzeltme yapmak üzere kendiliğinden başlattı. DUO, bu işi daha ucuza ve her adımı ekranda göstererek yapıyor. İncelemelerde bulunup düzeltilenler:
 
 - **Kontrolsüz aktarım:** `/uygula` artık kirli veya hazırlanmış değişiklik içeren bir projeyi reddediyor. `git merge --squash` çıkış kodunu kontrol ediyor. Hata olursa çalışmayı "uygulandı" diye işaretlemiyor ve worktree'yi silmiyor.
 - **İnceleme bütünlüğü:**
@@ -62,3 +62,12 @@ Clodex'te 6 bağımsız denetçi (Claude planı, Codex mimari/performans/taşın
   - Yarıda kalan DUO çalışması `failed` / `stopped` olarak kaydediliyor; worktree'nin yeri bildiriliyor.
 - **İptal ve bellek:** Yerel model HTTP'si yardımcı thread'de okunuyor; `/durdur` 0,2 saniyede etkili oluyor. Süreç çıktısının bellekte tutulan kısmı sınırlı.
 - **Derleme:** `build.ps1` her adımın çıkış kodunu kontrol ediyor ve eski bir exe'yi test etmiyor.
+- **Claude izolasyonu:** `--tools` ile kullanılabilir araçlar daraltılıyor (yazma modunda kabuk yok). MCP sunucuları ve hook'lar her zaman kapalı (`--strict-mcp-config`, `--disallowedTools mcp__*`, `disableAllHooks`). Windows 8.3 kısa yolları uzun yola çevriliyor, çünkü Claude'un izin kontrolü kısa yolları reddediyor.
+- **Test devri:**
+  - Claude bir dosyayı değiştirdiyse, incelemeden önce Codex planlanan testleri son hal üzerinde çalıştırıyor ve sonucu JSON olarak raporluyor.
+  - Başarısız test onayı engelliyor. Çalıştırılamayan test (Codex'in Windows sandbox'ı çoğu zaman yorumlayıcı başlatamıyor) yalnızca uyarı veriyor ve otomatik aktarımı engelliyor.
+- **Aktarım:**
+  - İncelenen commit kimliği birleştiriliyor (`--no-overwrite-ignore`).
+  - İzlenmeyen veya yoksayılan yerel dosyaların üzerine yazılmıyor. Windows'ta harf duyarsız karşılaştırma yapılıyor.
+  - Otomatik aktarım başarısız olsa bile çalışma onaylı kalıyor.
+- **Yerel model iptali:** Okuma `http.client` ile yapılıyor. `/durdur` soket tanıtıcısını kapatıyor; bu hem yanıt başlıklarını hem gövdeyi beklerken çalışıyor ve okuyucu thread'i de sonlanıyor.

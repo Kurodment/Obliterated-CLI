@@ -9,12 +9,6 @@ def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):  # Windows consoles default to cp1252; we print Turkish
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
-    # Clodex re-launches `sys.executable -m clodex`; inside the frozen exe that lands here.
-    if argv[:2] == ["-m", "clodex"]:
-        from . import config
-        config.enable_clodex()
-        from clodex.cli import main as clodex_main
-        return clodex_main(argv[2:])
     from . import VERSION, config
     if argv[:1] in (["--version"], ["-V"]):
         print("Obliterated CLI", VERSION)
@@ -32,10 +26,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def check() -> int:
-    from . import VERSION, clodex_mode, config
+    from . import VERSION, config
     from .providers import Claude, Codex, local
     rows = [("Claude Code", Claude().available()), ("Codex", Codex().available()),
-            ("Ollama", bool(config.find_ollama())), ("Clodex (isteğe bağlı)", clodex_mode.available())]
+            ("Ollama", bool(config.find_ollama()))]
     import textual  # noqa: F401
     print("Obliterated CLI", VERSION)
     for name, ok in rows:

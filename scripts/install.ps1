@@ -1,4 +1,4 @@
-# Copies the built exe to %LOCALAPPDATA%\Programs\Obliterated (the v1 install location).
+﻿# Copies the built exe to %LOCALAPPDATA%\Programs\Obliterated (the v1 install location).
 $ErrorActionPreference = "Stop"
 $target = Join-Path $env:LOCALAPPDATA "Programs\Obliterated"
 New-Item -ItemType Directory -Force $target | Out-Null

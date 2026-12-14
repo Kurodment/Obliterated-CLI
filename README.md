@@ -15,12 +15,13 @@ Claude planlar ve işi böler. Codex uygular. Sonra birbirlerinin kodunu inceler
 | **Claude / Codex** | Tek ajan. `@claude ...` veya `@codex ...` ile de gönderilir. |
 | **Yerel** | Ollama veya LM Studio'daki kendi modelin (ör. abliterated GGUF modelleri). |
 | `/otonom` | Duo + en az 3 düzeltme turu + onaylanınca otomatik aktarım. |
-| `/clodex` | v1'deki Clodex akışı (Clodex kuruluysa). |
 
 ## Ucuz çalışma
 
 - **Güvenlik:** Claude Code'un Windows'ta sandbox'ı yok. Bu yüzden Claude yazma modunda dosya düzenleyebilir ama genel komut çalıştıramaz; testleri Codex kendi sandbox'ında çalıştırır. Onay incelenen tam ağaca bağlıdır; `/uygula` kirli bir projeye veya incelemeden sonra değişmiş bir dala aktarım yapmaz.
 - **Tasarruf modu** (varsayılan açık): Claude çağrıları senin MCP sunucularını, genel ayarlarını ve skill'lerini yüklemez. Ölçüm: basit bir çağrı **0,49 $ → 0,03 $**. `/tasarruf kapa` ile tam yapılandırmaya dönersin.
+- `/ayar codex efor low|medium|high`: Codex çağrılarının akıl yürütme eforu. Düşük efor kotayı çok daha az harcar.
+- Testleri yalnızca Claude bir dosyaya dokunduğunda Codex ayrıca çalıştırır (Claude'un kabuğu yok). Codex kendi yazdığı kodun testini zaten kendi turunda çalıştırır.
 - Planlayıcı en fazla 5 görev üretir ve uygulamayı mümkün olduğunca Codex'e verir. Ayrı bir "inceleme görevi" oluşturmaz, çünkü inceleme kendi adımında yapılır.
 - **Yerel yönlendirici** (isteğe bağlı, `/yönlendir aç`): Ücretsiz yerel modelin isteği sınıflandırır (duo / claude / codex / yerel) ve uzun bağlamı özetler. Filtresiz yanıt gerektiren işleri yerel modele gönderir; bunu `/yönlendir yerel kapa` ile kapatabilirsin. Yerel model kapalıysa sessizce normal akışa döner.
 - `/panel` oturum ve proje bazında token sayılarını ve Claude maliyetini gösterir.
@@ -31,7 +32,7 @@ Claude planlar ve işi böler. Codex uygular. Sonra birbirlerinin kodunu inceler
 
 ## Kurulum
 
-Gerekenler: Windows, Python 3.12, Git, [Claude Code](https://docs.claude.com/en/docs/claude-code) ve/veya [Codex CLI](https://github.com/openai/codex). İsteğe bağlı: Ollama, LM Studio, Clodex.
+Gerekenler: Windows, Python 3.12, Git, [Claude Code](https://docs.claude.com/en/docs/claude-code) ve/veya [Codex CLI](https://github.com/openai/codex). İsteğe bağlı: Ollama, LM Studio. Codex PATH'te değilse yolunu `OBLITERATED_CODEX` ortam değişkeniyle ver.
 
 ```powershell
 git clone https://github.com/Kurodment/Obliterated-CLI
@@ -49,7 +50,7 @@ Tek dosyalık exe: `scripts\build.ps1` (testleri çalıştırır, sonra `dist\Ob
 
 `Tab` mod · `F1` komutlar · `F2` proje · `F3` demo · `F4` panel · `F5` pano aç/kapa · `Ctrl+X` durdur · `↑` geçmiş · `Ctrl+Q` çık
 
-Önemli komutlar: `/fark`, `/uygula`, `/pano`, `/durdur codex`, `/kuyruk`, `/tur 2`, `/rol codex test mühendisi`, `/ayar claude opus`, `/ayar yerel ctx 16384`, `/model`, `/izin oku`, `/not`, `/web`, `/terminal`. Tam liste için `/yardım`.
+Önemli komutlar: `/fark`, `/uygula`, `/pano`, `/durdur codex`, `/kuyruk`, `/tur 2`, `/rol codex test mühendisi`, `/ayar claude opus`, `/ayar yerel ctx 16384`, `/model`, `/izin oku`, `/not`, `/web`, `/terminal`, `/tasarruf`, `/persona`, `/yönlendir`. Tam liste için `/yardım`.
 
 ## Geliştirme
 

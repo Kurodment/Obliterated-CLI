@@ -8,7 +8,6 @@ from pathlib import Path
 
 LOCALAPPDATA = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
 DATA = Path(os.environ.get("OBLITERATED_DATA", LOCALAPPDATA / "Obliterated")).resolve()  # long path, no 8.3 names
-CLODEX_HOME = Path(os.environ.get("CLODEX_HOME", LOCALAPPDATA / "Programs/Clodex"))
 DEMO = Path(os.environ.get("OBLITERATED_DEMO", DATA / "Demo")).resolve()
 WORKTREES = DATA / "worktrees"
 
@@ -17,10 +16,11 @@ HOST_VARIABLES = (
     "CODEX_APP_RUNTIME_CLI_PATH", "CODEX_CLI_PATH", "CODEX_WINDOWS_REGISTERED_CORE",
     "CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY", "CODEX_APP_TOOLS_PIPE_PATH",
     "CODEX_TASK_WORKSPACE_VERIFYING_IDENTITY", "CLAUDECODE", "CLAUDE_PROJECT_DIR",
-    "CLAUDE_CODE_ENTRYPOINT", "CLODEX_REPO_ROOT",
+    "CLAUDE_CODE_ENTRYPOINT",
 )
 
-CODEX_VENDOR = CLODEX_HOME / "codex-cli/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin"
+# The standalone Codex CLI that was installed next to the old Clodex bridge; PATH is checked first.
+CODEX_VENDOR = LOCALAPPDATA / "Programs/Clodex/codex-cli/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin"
 
 
 def find_claude() -> Path | None:
@@ -32,11 +32,14 @@ def find_claude() -> Path | None:
 
 
 def find_codex() -> Path | None:
-    vendor = CODEX_VENDOR / "codex.exe"
-    if vendor.exists():
-        return vendor
+    configured = os.environ.get("OBLITERATED_CODEX")
+    if configured and Path(configured).exists():
+        return Path(configured)
     found = shutil.which("codex.exe") or shutil.which("codex")
-    return Path(found) if found else None
+    if found:
+        return Path(found)
+    vendor = CODEX_VENDOR / "codex.exe"
+    return vendor if vendor.exists() else None
 
 
 def find_ollama() -> Path | None:
@@ -55,24 +58,6 @@ def child_env() -> dict[str, str]:
     env["PATH"] = os.pathsep.join([*extra, env.get("PATH", "")])
     env["PYTHONUTF8"] = "1"
     return env
-
-
-def enable_clodex() -> bool:
-    """Make the Clodex package importable from its own install when it is not in this environment."""
-    try:
-        import clodex  # noqa: F401
-        return True
-    except ImportError:
-        pass
-    site = CLODEX_HOME / "Lib/site-packages"
-    if (site / "clodex").is_dir():
-        sys.path.append(str(site))
-        try:
-            import clodex  # noqa: F401
-            return True
-        except ImportError:
-            return False
-    return False
 
 
 def ensure_data() -> None:

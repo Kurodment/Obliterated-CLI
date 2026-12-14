@@ -2,6 +2,8 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+import pytest
+
 from obliterated.procs import Jobs
 from obliterated.providers import Request, claude, codex, local
 
@@ -38,7 +40,15 @@ def test_claude_args_readonly_and_write():
     assert "Bash" not in tools and "PowerShell" not in tools and "Edit" in tools
     assert "--allowedTools" not in rw
     assert "--strict-mcp-config" in rw
-    assert "--strict-mcp-config" not in provider.args(Request("p", cwd=".", lean=False))
+    full = provider.args(Request("p", cwd=".", lean=False))
+    assert "--strict-mcp-config" in full
+    assert full[full.index("--disallowedTools") + 1] == "mcp__*"
+
+
+def test_codex_effort_override():
+    args = codex.Codex(exe="codex.exe").args(Request("p", cwd=".", effort="low"))
+    assert args[args.index("-c") + 1] == 'model_reasoning_effort="low"'
+    assert "-c" not in codex.Codex(exe="codex.exe").args(Request("p", cwd="."))
 
 
 def test_claude_usage_counts_cache():

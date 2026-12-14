@@ -9,7 +9,7 @@
 
 ## Sıradakiler
 
-1. **Codex Windows sandbox'ında test çalıştırma.** İlk canlı denemede Codex `workspace-write` sandbox'ı içinde Python'u çalıştıramadı; testi inceleme sırasında Claude çalıştırdı. Testleri DUO'nun kendisi worktree'de çalıştırıp sonucu iki ajana vermeli.
+1. **Testleri Codex sandbox'ı dışında güvenle çalıştırmak.** Codex'in Windows sandbox'ı çoğu zaman Python başlatamıyor; testler şimdilik "doğrulanamadı" olarak işaretleniyor. Kısıtlı bir test koşucusu (izinli komut listesi, worktree içinde) eklenmeli.
 2. **Kullanıcı müdahalesi.** Çalışan bir DUO'ya mesaj enjekte etmek (ör. "@codex şu dosyaya dokunma"). Bu mesaj panoya düşmeli ve bir sonraki ajan turuna eklenmeli.
 3. **Oturum sürekliliği.** Claude `--resume` ve Codex `exec resume` ile ajanların kendi oturumlarını korumak. Böylece düzeltme turlarında bağlam baştan gönderilmez, maliyet düşer.
 4. **Paralel worktree.** İki ajanı ayrı worktree'lerde çalıştırıp çakışmaları birleştirme adımında çözmek.

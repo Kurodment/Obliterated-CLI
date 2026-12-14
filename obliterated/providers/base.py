@@ -23,6 +23,7 @@ class Request:
     system: str = ""
     history: list[dict] = field(default_factory=list)  # only used by chat-style (local) providers
     web: bool = False
+    effort: str = ""  # reasoning effort override (Codex), e.g. "low" to save quota
     lean: bool = True  # skip the user's MCP servers, global settings and skills (much cheaper)
 
 

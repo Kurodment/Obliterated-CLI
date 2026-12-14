@@ -12,7 +12,7 @@ import time
 from collections import deque
 from pathlib import Path
 
-from . import VERSION, clodex_mode, collab, config, tools
+from . import VERSION, collab, config, tools
 from .bus import Bus, Event
 from .procs import Stopped, git
 from .providers import local
@@ -30,10 +30,8 @@ COMMANDS = {
     "/codex": "Tek ajan: Codex  (@codex metin de olur)",
     "/yerel": "Yerel model sohbeti",
     "/otonom": "DUO + 3 düzeltme turu + onaylanınca otomatik aktarım",
-    "/clodex": "Eski Clodex akışı (plan → uygulama → denetim)",
     "/fark": "Son DUO çalışmasının farkı",
-    "/uygula": "Son DUO dalını projeye aktar • /uygula clodex",
-    "/durum": "Son Clodex görevini izle",
+    "/uygula": "Son DUO dalını projeye aktar",
     "/pano": "Ajanlar arası mesaj panosu",
     "/durdur": "Hepsini durdur • /durdur codex yalnız bir ajanı",
     "/kuyruk": "Sıradaki mesajlar • /kuyruk sil",
@@ -45,7 +43,7 @@ COMMANDS = {
     "/tasarruf": "Claude çağrılarında MCP/genel ayarları atla (~18x ucuz) • /tasarruf aç|kapa",
     "/tur": "DUO en fazla düzeltme turu • /tur 2",
     "/rol": "Ajan uzmanlığı • /rol codex test mühendisi",
-    "/ayar": "Model • /ayar claude opus • /ayar yerel ctx 8192 • varsayılan",
+    "/ayar": "Model • /ayar claude opus • /ayar codex efor medium • /ayar yerel ctx 8192 • varsayılan",
     "/izin": "Ajan erişimi • /izin oku|yaz",
     "/not": "Proje notu (her göreve eklenir) • /not sil",
     "/oku": "Projedeki dosyayı göster",
@@ -83,7 +81,6 @@ def tools_info() -> str:
                                                         .get("mcpServers", {})) or "yok"))
     except (OSError, ValueError) as exc:
         entries.append(f"Yapılandırma okunamadı: {exc}")
-    entries.append("Clodex • " + ("kurulu" if clodex_mode.available() else "yok"))
     return "\n".join(entries) or "Yapılandırma bulunamadı."
 
 
@@ -163,7 +160,7 @@ class Controller:
         if key.startswith("@"):
             key = "/" + key[1:]
         if self.busy and key not in INSTANT:
-            if key.startswith("/") and key[1:] not in MODES and key not in ("/otonom", "/clodex", "/web", "/terminal"):
+            if key.startswith("/") and key[1:] not in MODES and key not in ("/otonom", "/web", "/terminal"):
                 self.bus.notify("Görev sürüyor. /durdur veya /kuyruk kullan.")
                 return
             if len(self.pending) == self.pending.maxlen:
@@ -197,9 +194,9 @@ class Controller:
                 self.select_mode(mode)
                 return
             line = arg
-        elif key in ("/otonom", "/clodex", "/web", "/terminal", "/model", "/studio", "/git", "/durum", "/uygula"):
+        elif key in ("/otonom", "/web", "/terminal", "/model", "/studio", "/git", "/uygula"):
             mode, line = key, arg
-            if key in ("/otonom", "/clodex", "/web", "/terminal") and not line:
+            if key in ("/otonom", "/web", "/terminal") and not line:
                 raise ValueError(f"{key} komutundan sonra ne yapılacağını yaz.")
         elif key.startswith("/"):
             raise ValueError("Komut bulunamadı. /yardım ile komutları aç.")
@@ -213,7 +210,7 @@ class Controller:
 
     # ------------------------------------------------------------------ jobs
     def start(self, mode: str, line: str) -> None:
-        self.channel = {"/otonom": "duo", "/clodex": "duo", "/web": "codex"}.get(mode, mode if mode in MODES else None)
+        self.channel = {"/otonom": "duo", "/web": "codex"}.get(mode, mode if mode in MODES else None)
         self.team.jobs.reset()
         self.busy = True
         self.started = time.monotonic()
@@ -264,21 +261,9 @@ class Controller:
             team.ask("Codex", "Web araması yap, kısa özetle ve kaynak bağlantılarını ver: " + line,
                      readonly=True, web=True, label="Web")
             return
-        if mode == "/durum":
-            run = clodex_mode.latest(self.project)
-            if not run:
-                return self.bus.say("Sistem", "Bu projede Clodex görevi yok.")
-            self.bus.say("Sistem", run.get("task") or run["id"], "Son Clodex görevi")
-            clodex_mode.watch(self.bus, team.jobs, clodex_mode.manager(self.project), run["id"])
-            return
         if mode == "/uygula":
             if self.store.get("access") == "oku":
                 raise ValueError("Salt okunur modda değişiklik aktarılamaz.")
-            if line == "clodex":
-                run = clodex_mode.latest(self.project)
-                if not run or run["status"] != "approved":
-                    raise ValueError("Son Clodex görevi aktarım için onaylı değil.")
-                return self.bus.say("Sistem", clodex_mode.apply(self.project, run["id"]))
             return self.bus.say("Sistem", collab.apply_last(self.store, self.project), "Aktarım")
         readonly = False
         if mode == "duo" and self.router.enabled:
@@ -313,11 +298,6 @@ class Controller:
                     "empty": "Hiç dosya değişmedi."}.get(result.status, result.status)
             self.bus.say("Sistem", text + (f"\n{result.summary}" if result.summary else ""), "DUO sonucu")
             self.context.append(f"DUO sonucu: {result.status} {result.summary[:600]}")
-        elif mode == "/clodex":
-            if self.store.get("access") == "oku":
-                raise ValueError("Salt okunur modda /clodex çalışmaz. /izin yaz ile aç.")
-            status = clodex_mode.run(self.bus, team.jobs, self.project, task)
-            self.context.append("Clodex görevi: " + status)
         elif mode == "paralel":
             for actor, body in collab.parallel(team, self.bus, self.store, task).items():
                 self.context.append(actor + ": " + body[:1800])
@@ -446,7 +426,13 @@ class Controller:
         elif key in ("/rol", "/ayar"):
             actor, _, value = arg.partition(" ")
             actor = actor.title()
-            if key == "/ayar" and actor == "Yerel":
+            if key == "/ayar" and actor == "Codex" and value.split()[:1] == ["efor"]:
+                level = value.split()[1] if len(value.split()) == 2 else ""
+                if level not in ("low", "medium", "high", "xhigh", "varsayılan"):
+                    raise ValueError("/ayar codex efor low|medium|high|xhigh|varsayılan")
+                store.put("effort_Codex", "" if level == "varsayılan" else level)
+                text = f"Codex akıl yürütme eforu • {level}"
+            elif key == "/ayar" and actor == "Yerel":
                 name, _, number = value.partition(" ")
                 if name != "ctx" or not number.isdecimal() or not 2048 <= int(number) <= 131072:
                     raise ValueError("/ayar yerel ctx 8192  (2048–131072)")
@@ -475,7 +461,7 @@ class Controller:
                          f"yönlendirici {'açık' if store.flag('router') else 'kapalı'}")
             lines.append(f"Bu oturum • {tokens_in:,} giriş / {tokens_out:,} çıkış token")
             lines.append(store.stats())
-            lines.append("Not: /clodex modunun token kullanımı ölçülemiyor. Sağlayıcı kotası bilinmiyor.")
+            lines.append(f"Codex eforu • {store.get('effort_Codex') or 'varsayılan'}   •   Sağlayıcı kotası bilinmiyor.")
             text = "\n".join(lines)
         self.bus.say("Sistem", text, key)
 

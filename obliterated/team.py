@@ -32,7 +32,8 @@ class Team:
         system = persona.system_for(actor, self.store.flag("persona", True), self.store.get("role_" + actor))
         # resolve() expands Windows 8.3 short names (KURODM~1); Claude's permission check rejects them
         request = Request(prompt, Path(cwd or self.project).resolve(), readonly or self.store.get("access") == "oku", model or "",
-                          system, history or [], web, self.store.flag("tasarruf", True))
+                          system, history or [], web, self.store.get("effort_" + actor),
+                          self.store.flag("tasarruf", True))
         self.bus.agent(actor, label or "çalışıyor")
         stream = self.bus.stream(actor, label)
         try:
