@@ -1,0 +1,107 @@
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+from obliterated.procs import Jobs
+from obliterated.providers import Request, claude, codex, local
+
+
+def test_claude_parser_streams_text_and_tools(bus, events):
+    stream = bus.stream("Claude")
+    parser = claude.ClaudeParser(stream)
+    lines = [
+        {"type": "system", "subtype": "init"},
+        {"type": "stream_event", "event": {"type": "content_block_start", "content_block": {"type": "text"}}},
+        {"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Mer"}}},
+        {"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "haba"}}},
+        {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "a.py"}}]}},
+        {"type": "stream_event", "event": {"type": "content_block_start", "content_block": {"type": "text"}}},
+        {"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Bitti"}}},
+        {"type": "result", "result": "Bitti", "usage": {"input_tokens": 3, "output_tokens": 2}, "total_cost_usd": 0.01},
+    ]
+    for line in lines:
+        parser.feed(json.dumps(line))
+    parser.feed("not json")
+    assert "".join(stream.text) == "Merhaba\n\nBitti"
+    assert any(e.kind == "stream.tool" and e.body == "Read a.py" for e in events)
+    assert parser.result["total_cost_usd"] == 0.01
+
+
+def test_claude_args_readonly_and_write():
+    provider = claude.Claude(exe="claude.exe")
+    ro = provider.args(Request("p", cwd=".", readonly=True, system="S"))
+    assert "plan" in ro and "--tools" in ro and ro[ro.index("--append-system-prompt") + 1] == "S"
+    rw = provider.args(Request("p", cwd=".", model="opus"))
+    assert "acceptEdits" in rw and "--allowedTools" in rw and rw[rw.index("--model") + 1] == "opus"
+    assert "--strict-mcp-config" in rw
+    assert "--strict-mcp-config" not in provider.args(Request("p", cwd=".", lean=False))
+
+
+def test_claude_usage_counts_cache():
+    usage = claude.normalize_usage({"input_tokens": 2, "cache_creation_input_tokens": 100,
+                                    "cache_read_input_tokens": 50, "output_tokens": 7})
+    assert usage == {"input_tokens": 152, "output_tokens": 7}
+
+
+def test_codex_parser(bus, events):
+    stream = bus.stream("Codex")
+    parser = codex.CodexParser(stream)
+    for line in [
+        {"type": "thread.started", "thread_id": "x"},
+        {"type": "item.started", "item": {"type": "command_execution", "command": "pytest -q"}},
+        {"type": "item.completed", "item": {"type": "command_execution", "command": "pytest -q", "exit_code": 1}},
+        {"type": "item.completed", "item": {"type": "file_change", "changes": [{"path": "a.py", "kind": "update"}]}},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "Düzelttim."}},
+        {"type": "turn.completed", "usage": {"input_tokens": 7, "output_tokens": 3}},
+    ]:
+        parser.feed(json.dumps(line))
+    assert parser.messages == ["Düzelttim."]
+    assert parser.usage["output_tokens"] == 3
+    tools = [e.body for e in events if e.kind == "stream.tool"]
+    assert "$ pytest -q" in tools and "update a.py" in tools and any("çıkış kodu 1" in t for t in tools)
+
+
+def test_codex_web_flag_is_top_level():
+    args = codex.Codex(exe="codex.exe").args(Request("p", cwd=".", readonly=True, web=True))
+    assert args.index("--search") < args.index("exec")
+    assert args[args.index("--sandbox") + 1] == "read-only"
+
+
+def test_trim_history_keeps_newest():
+    history = [{"role": "user", "content": "x" * 1000} for _ in range(40)]
+    kept = local.trim_history(history, ctx=2048)
+    assert 1 <= len(kept) <= 4 and kept[-1] is history[-1]
+
+
+class _Ollama(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"version":"test"}')
+
+    def do_POST(self):
+        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.payloads.append(payload)
+        self.send_response(200)
+        self.end_headers()
+        for chunk in ({"message": {"content": "Sel"}}, {"message": {"content": "am"}},
+                      {"done": True, "prompt_eval_count": 4, "eval_count": 2}):
+            self.wfile.write((json.dumps(chunk) + "\n").encode())
+
+
+def test_local_ollama_streams(bus, monkeypatch):
+    server = HTTPServer(("127.0.0.1", 0), _Ollama)
+    server.payloads = []
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(local, "OLLAMA", f"http://127.0.0.1:{server.server_port}/api/")
+    try:
+        stream = bus.stream("Yerel")
+        reply = local.Local(ctx=4096).run(Request("selam", cwd=".", model="m:latest", system="kısa ol"), stream, Jobs())
+    finally:
+        server.shutdown()
+    assert reply.text == "Selam" and reply.usage == {"input_tokens": 4, "output_tokens": 2}
+    sent = server.payloads[0]
+    assert sent["options"]["num_ctx"] == 4096 and sent["messages"][0]["role"] == "system" and sent["stream"]

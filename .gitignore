@@ -6,3 +6,5 @@ dist/
 *.spec.bak
 .pytest_cache/
 .obliterated/
+Obliterated.spec
+*.egg-info/

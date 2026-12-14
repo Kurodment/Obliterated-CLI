@@ -1,0 +1,189 @@
+"""Local models through Ollama (11434) or LM Studio (1234). Streams tokens; loopback only."""
+from __future__ import annotations
+
+import json
+import subprocess
+import time
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request as HttpRequest, build_opener
+
+from .. import config
+from ..bus import Stream
+from ..procs import NO_WINDOW, Jobs
+from .base import ProviderError, Reply, Request
+
+OLLAMA = "http://127.0.0.1:11434/api/"
+STUDIO = "http://127.0.0.1:1234/v1/"
+DEFAULT_CTX = 8192
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_opener = build_opener(ProxyHandler({}), _NoRedirect())
+
+
+def _open(url: str, payload: dict | None = None, timeout: float = 4):
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    return _opener.open(HttpRequest(url, data=body, headers={"Content-Type": "application/json"}), timeout=timeout)
+
+
+def _error(exc: Exception, studio: bool) -> ProviderError:
+    if isinstance(exc, HTTPError):
+        try:
+            detail = json.load(exc).get("error")
+        except (ValueError, OSError):
+            detail = None
+        if isinstance(detail, dict):
+            detail = detail.get("message")
+        return ProviderError(detail or f"{'LM Studio' if studio else 'Ollama'} HTTP {exc.code}")
+    if studio:
+        return ProviderError("LM Studio yerel sunucusu 1234 portunda yanıt vermedi.")
+    return ProviderError("Ollama yanıt vermedi. Ollama kurulu ve açık mı?")
+
+
+def get_json(endpoint: str, studio: bool = False) -> dict:
+    try:
+        with _open((STUDIO if studio else OLLAMA) + endpoint) as response:
+            return json.load(response)
+    except (HTTPError, URLError, TimeoutError, ConnectionError) as exc:
+        raise _error(exc, studio) from exc
+
+
+def ollama_running() -> bool:
+    try:
+        get_json("version")
+        return True
+    except ProviderError:
+        return False
+
+
+def start_ollama(wait: float = 20) -> bool:
+    """Start `ollama serve` in the background when it is installed but not running."""
+    if ollama_running():
+        return True
+    exe = config.find_ollama()
+    if not exe:
+        return False
+    subprocess.Popen([str(exe), "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     stdin=subprocess.DEVNULL, creationflags=NO_WINDOW | getattr(subprocess, "DETACHED_PROCESS", 0))
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        if ollama_running():
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def installed() -> list[str]:
+    """Models registered on disk, read without the Ollama server."""
+    folder = Path.home() / ".ollama/models/manifests"
+    result = []
+    for file in folder.glob("**/*"):
+        if not file.is_file():
+            continue
+        parts = file.relative_to(folder).parts
+        if len(parts) < 3:
+            continue
+        prefix = parts[:-1]
+        if prefix[0] == "registry.ollama.ai":
+            prefix = prefix[1:]
+            if prefix and prefix[0] == "library":
+                prefix = prefix[1:]
+        result.append("/".join(prefix) + ":" + parts[-1])
+    return sorted(result)
+
+
+def ollama_models() -> list[str]:
+    return [m["name"] for m in get_json("tags").get("models", [])
+            if m.get("name") and not m.get("remote_host") and not m["name"].endswith((":cloud", "-cloud"))]
+
+
+def studio_models() -> list[str]:
+    return ["LM/" + m["id"] for m in get_json("models", studio=True).get("data", []) if m.get("id")]
+
+
+def trim_history(history: list[dict], ctx: int, keep: int = 24) -> list[dict]:
+    """Keep the newest messages that fit roughly in half of the context window (~3 chars per token)."""
+    budget = ctx * 3 // 2
+    kept: list[dict] = []
+    for message in reversed(history[-keep:]):
+        budget -= len(message.get("content", ""))
+        if budget < 0 and kept:
+            break
+        kept.append(message)
+    return kept[::-1]
+
+
+class Local:
+    name = "Yerel"
+
+    def __init__(self, ctx: int = DEFAULT_CTX) -> None:
+        self.ctx = ctx
+
+    def available(self) -> bool:
+        return bool(installed()) or ollama_running()
+
+    def run(self, request: Request, stream: Stream, jobs: Jobs) -> Reply:
+        if not request.model:
+            raise ProviderError("Yerel model seçilmedi. /model ile seç.")
+        studio = request.model.startswith("LM/")
+        messages = ([{"role": "system", "content": request.system}] if request.system else [])
+        messages += trim_history(request.history, self.ctx) + [{"role": "user", "content": request.prompt}]
+        if studio:
+            url = STUDIO + "chat/completions"
+            payload = {"model": request.model[3:], "messages": messages, "stream": True,
+                       "stream_options": {"include_usage": True}}
+        else:
+            if not ollama_running() and not start_ollama():
+                raise ProviderError("Ollama başlatılamadı. Ollama uygulamasını açıp tekrar dene.")
+            url = OLLAMA + "chat"
+            payload = {"model": request.model, "messages": messages, "stream": True, "keep_alive": "5m",
+                       "think": False, "options": {"num_ctx": self.ctx}}
+        usage: dict = {}
+        try:
+            response = _open(url, payload, timeout=300)
+        except (HTTPError, URLError, TimeoutError, ConnectionError) as exc:
+            error = _error(exc, studio)
+            if not studio and "think" in str(error).lower():  # models without a thinking switch
+                payload.pop("think", None)
+                try:
+                    response = _open(url, payload, timeout=300)
+                except (HTTPError, URLError, TimeoutError, ConnectionError) as again:
+                    raise _error(again, studio) from again
+            else:
+                raise error from exc
+        with response:
+            for raw in response:
+                jobs.check(self.name)
+                line = raw.decode("utf-8", "replace").strip()
+                if studio:
+                    if not line.startswith("data:") or line.endswith("[DONE]"):
+                        continue
+                    chunk = json.loads(line[5:])
+                    for choice in chunk.get("choices", []):
+                        stream.delta((choice.get("delta") or {}).get("content") or "")
+                    if chunk.get("usage"):
+                        usage = {"input_tokens": chunk["usage"].get("prompt_tokens", 0),
+                                 "output_tokens": chunk["usage"].get("completion_tokens", 0)}
+                elif line:
+                    chunk = json.loads(line)
+                    if chunk.get("error"):
+                        raise ProviderError(chunk["error"])
+                    stream.delta((chunk.get("message") or {}).get("content") or "")
+                    if chunk.get("done"):
+                        usage = {"input_tokens": chunk.get("prompt_eval_count", 0),
+                                 "output_tokens": chunk.get("eval_count", 0)}
+        text = "".join(stream.text).strip()
+        if not text:
+            raise ProviderError("Yerel model boş yanıt verdi.")
+        return Reply(text, usage)
+
+    def complete(self, model: str, prompt: str, jobs: Jobs, system: str = "") -> str:
+        """Non-streamed helper for router/summary calls."""
+        from ..bus import Bus
+        silent = Bus().stream(self.name)
+        return self.run(Request(prompt=prompt, cwd=config.DATA, model=model, system=system), silent, jobs).text

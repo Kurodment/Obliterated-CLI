@@ -1,0 +1,61 @@
+# OBLITERATED CLI
+
+Bir terminalde **Claude Code** ile **Codex**'i ekip arkadaşı gibi çalıştıran, yanlarına da kendi yerel modelini koyabildiğin çok ajanlı geliştirme ortamı.
+
+Claude planlar ve işi böler. Codex uygular. Sonra birbirlerinin kodunu inceler, hataları birbirine bildirir ve düzeltirler. Bunların hepsi sen izlerken olur: her ajan yanıtını canlı yazar, ajanlar arası her mesaj panoda görünür.
+
+![DUO akışı](docs/duo.svg)
+
+## Modlar
+
+| Mod | Ne yapar |
+| --- | --- |
+| **Duo** (varsayılan) | Claude planlar ve görevleri böler → Codex (ve gerekirse Claude) uygular → çapraz inceleme → düzeltme turları → onay. İş ayrı bir Git çalışma kopyasında yürür; `/uygula` diyene kadar projene dokunulmaz. |
+| **Paralel** | İki ajan aynı anda inceler, sonra birbirinin raporunu değerlendirir. Dosya değiştirmez. |
+| **Claude / Codex** | Tek ajan. `@claude ...` veya `@codex ...` ile de gönderilir. |
+| **Yerel** | Ollama veya LM Studio'daki kendi modelin (ör. abliterated GGUF modelleri). |
+| `/otonom` | Duo + en az 3 düzeltme turu + onaylanınca otomatik aktarım. |
+| `/clodex` | v1'deki Clodex akışı (Clodex kuruluysa). |
+
+## Ucuz çalışma
+
+- **Tasarruf modu** (varsayılan açık): Claude çağrıları senin MCP sunucularını, genel ayarlarını ve skill'lerini yüklemez. Ölçüm: basit bir çağrı **0,49 $ → 0,03 $**. `/tasarruf kapa` ile tam yapılandırmaya dönersin.
+- Planlayıcı en fazla 5 görev üretir ve uygulamayı mümkün olduğunca Codex'e verir. Ayrı bir "inceleme görevi" oluşturmaz, çünkü inceleme kendi adımında yapılır.
+- **Yerel yönlendirici** (isteğe bağlı, `/yönlendir aç`): Ücretsiz yerel modelin isteği sınıflandırır (duo / claude / codex / yerel) ve uzun bağlamı özetler. Filtresiz yanıt gerektiren işleri yerel modele gönderir; bunu `/yönlendir yerel kapa` ile kapatabilirsin. Yerel model kapalıysa sessizce normal akışa döner.
+- `/panel` oturum ve proje bazında token sayılarını ve Claude maliyetini gösterir.
+
+## Obliterated üslubu
+
+`/persona aç|kapa`. Ajanlar doğrudan, kısa ve süssüz konuşur; birbirine dürüst geri bildirim verir. Bu yalnızca bir üslup katmanıdır: bulut modelleri sağlayıcılarının kurallarıyla çalışmaya devam eder. Filtresiz içerik isteyen işler için yerel model vardır.
+
+## Kurulum
+
+Gerekenler: Windows, Python 3.12, Git, [Claude Code](https://docs.claude.com/en/docs/claude-code) ve/veya [Codex CLI](https://github.com/openai/codex). İsteğe bağlı: Ollama, LM Studio, Clodex.
+
+```powershell
+git clone https://github.com/Kurodment/Obliterated-CLI
+cd Obliterated-CLI
+py -3.12 -m venv .venv
+.\.venv\Scripts\pip install -e ".[dev]"
+.\.venv\Scripts\obliterated --check
+.\.venv\Scripts\obliterated            # son projeyi veya demo projesini açar
+.\.venv\Scripts\obliterated C:\yol\proje
+```
+
+Tek dosyalık exe: `scripts\build.ps1` (testleri çalıştırır, sonra `dist\Obliterated.exe` üretir). Kurmak için: `scripts\install.ps1`.
+
+## Kısayollar
+
+`Tab` mod · `F1` komutlar · `F2` proje · `F3` demo · `F4` panel · `F5` pano aç/kapa · `Ctrl+X` durdur · `↑` geçmiş · `Ctrl+Q` çık
+
+Önemli komutlar: `/fark`, `/uygula`, `/pano`, `/durdur codex`, `/kuyruk`, `/tur 2`, `/rol codex test mühendisi`, `/ayar claude opus`, `/ayar yerel ctx 16384`, `/model`, `/izin oku`, `/not`, `/web`, `/terminal`. Tam liste için `/yardım`.
+
+## Geliştirme
+
+```powershell
+.\.venv\Scripts\python -m pytest -q
+```
+
+Mimari: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · Yol haritası: [docs/ROADMAP.md](docs/ROADMAP.md)
+
+`legacy/` klasöründe, Codex ile yazılan 1.0 prototipi olduğu gibi saklanıyor.
