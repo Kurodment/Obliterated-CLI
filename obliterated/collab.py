@@ -185,9 +185,14 @@ class Duo:
     def worktree(self, run_id: str) -> tuple[Path, str, str]:
         if not git(self.project, "rev-parse", "--verify", "HEAD", check=False).strip():
             raise RuntimeError("Projede hiç commit yok. Önce bir commit oluştur.")
-        if git(self.project, "status", "--porcelain").strip():
-            self.bus.say("Uyarı", "Projede commit'lenmemiş değişiklikler var. Ekip son commit üzerinden çalışacak; "
-                         "bu değişiklikler görünmeyecek.", "DUO")
+        status = [line for line in git(self.project, "status", "--porcelain").splitlines() if line.strip()]
+        changed = [line[3:] for line in status]
+        if changed:
+            kind = ("izlenmeyen dosyalar" if all(line.startswith("??") for line in status)
+                    else "commit'lenmemiş değişiklikler")
+            names = ", ".join(changed[:5]) + (f" (+{len(changed) - 5})" if len(changed) > 5 else "")
+            self.bus.say("Uyarı", f"Projede {kind} var: {names}\nEkip son commit üzerinden çalışır; bunları görmez. "
+                         "Gerekliyse /kaydet ile commit'le.", "DUO")
         base = git(self.project, "rev-parse", "HEAD").strip()
         path = worktree_root(self.project) / run_id
         path.parent.mkdir(parents=True, exist_ok=True)
